@@ -66,9 +66,13 @@ with current Octra mainnet (`octra-mainnet`) and SQLite 3.55.0.
   `scalar_work` and `20M` cap, `25000` mainnet default = `25M` work); legacy
   unscoped env vars fail closed with migration guidance.
 - Derived `deploy_circle` and `circle_program_update` minimum OU from
-  `max(network_minimum, 16 * len(code_b64))` (`11,569,664` OU for the bundled
-  `0.7.0` WASM), blocking silent multi-OCT mainnet deploys without explicit
-  authorization and never silently escalating explicit `--ou` / `--create-ou`.
+  `max(network_minimum, 16 * len(code_b64))` on devnet (`11,569,664` OU for the
+  bundled `0.7.0` WASM under active `scalar_work`) and from
+  `max(network_minimum, 200,000)` on mainnet (`200,000` OU / `0.20 OCT`, matching
+  upstream `rule_graph.ml` and `circle_metadata` signed-fee billing with a
+  pinned `1.0 OCT` RPC-minimum ceiling), blocking silent `> 1 OCT` mainnet
+  deploys without explicit authorization and never silently escalating explicit
+  `--ou` / `--create-ou`.
 - Added mainnet two-step sealed provisioning (`deploy_circle` with
   `privacy_class: "sealed"` and `code_b64: null`, followed by owner
   `circle_program_update`) to match upstream `tx_envelope.ml` public-image rules

@@ -36,7 +36,7 @@ octra-sqlite [DATABASE] [SQL...]
 octra-sqlite [DATABASE] --file query.sql --read-only
 octra-sqlite new NAME [SQL...]
 octra-sqlite new NAME --read-mode public --file schema.sql --manifest database.json --json
-octra-sqlite new --resume oct://mainnet/oct... --create-ou 11569664
+octra-sqlite new --resume oct://mainnet/oct... --create-ou 200000
 octra-sqlite restore [DATABASE] --dry-run --file dump.sql
 octra-sqlite restore [DATABASE] --file dump.sql --json-summary
 octra-sqlite status [DATABASE] [--local | --limits | --ready | --verify | --integrity | --write-smoke]

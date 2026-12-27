@@ -161,8 +161,11 @@ pub(super) fn format_ou_as_oct(ou: u64) -> String {
     format!("{}.{:06} OCT", ou / 1_000_000, ou % 1_000_000)
 }
 
+/// Upstream `lite_node` (`rule_graph.ml::scalar_work_activation_for_chain`) activates
+/// `scalar_work` code-load pricing on devnet only (`None` on `octra-mainnet`, where
+/// `circle_metadata` charges signed `tx.ou` with a `200,000` OU floor).
 pub(super) fn scalar_work_active_for_pin(pin: &NetworkPin) -> bool {
-    pin.is_mainnet() || pin.chain_id() == NetworkPin::devnet().chain_id()
+    pin.chain_id() == NetworkPin::devnet().chain_id()
 }
 
 pub(super) fn resolve_shell_deploy_ou(

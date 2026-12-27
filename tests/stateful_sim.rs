@@ -200,16 +200,19 @@ fn sim_sealed_mainnet_interrupted_install_recovers_via_new_resume_without_second
     #[derive(Default)]
     struct ChainState {
         nonce: i64,
+        fee_minimum: u64,
         shell_circle: Option<String>,
         installed_code_hash: Option<String>,
         deploy_circle_submits: usize,
         program_update_submits: usize,
+        submitted_ous: Vec<String>,
         fail_first_install_nonce: bool,
         last_tx: Option<Value>,
     }
 
     let state = Arc::new(Mutex::new(ChainState {
         nonce: 10,
+        fee_minimum: 600_000,
         fail_first_install_nonce: true,
         ..Default::default()
     }));
@@ -223,7 +226,7 @@ fn sim_sealed_mainnet_interrupted_install_recovers_via_new_resume_without_second
                 "chain_id": "octra-mainnet",
                 "tx_signing": { "mode": "opening", "domain": "octra-mainnet" }
             }),
-            "octra_recommendedFee" => json!({ "minimum": "200000" }),
+            "octra_recommendedFee" => json!({ "minimum": s.fee_minimum.to_string() }),
             "octra_balance" => {
                 if s.shell_circle.is_some() && s.fail_first_install_nonce {
                     s.fail_first_install_nonce = false;
@@ -240,6 +243,7 @@ fn sim_sealed_mainnet_interrupted_install_recovers_via_new_resume_without_second
                 let op = wire["op_type"].as_str().unwrap();
                 let hash = wire_body_hash(&wire);
                 s.nonce = wire["nonce"].as_i64().unwrap();
+                s.submitted_ous.push(wire["ou"].as_str().unwrap().to_string());
                 if op == "deploy_circle" {
                     s.deploy_circle_submits += 1;
                     s.shell_circle = Some(wire["to_"].as_str().unwrap().to_string());
@@ -273,7 +277,8 @@ fn sim_sealed_mainnet_interrupted_install_recovers_via_new_resume_without_second
         Some(json!({ "jsonrpc": "2.0", "id": 1, "result": result }))
     });
 
-    // 1. Bare mainnet `new` without explicit --create-ou fails closed (> 1 OCT spend guard).
+    // 1. Bare mainnet `new` when combined two-step spend exceeds 1 OCT (0.60 + 0.60 = 1.20 OCT)
+    // fails closed (> 1 OCT spend guard) without submitting.
     let blocked = octra_sqlite()
         .args(["new", "prod_db", "--network", "mainnet", "--rpc", &server.url, "--wallet"])
         .arg(&wallet)
@@ -288,11 +293,14 @@ fn sim_sealed_mainnet_interrupted_install_recovers_via_new_resume_without_second
     assert_eq!(blocked_err["error"]["code"], "budget_error");
     assert_eq!(state.lock().unwrap().deploy_circle_submits, 0);
 
-    // 2. Explicit --create-ou submits sealed shell, then hits injected RPC failure before install.
+    // 2. Under real mainnet `circle_metadata` floor (200,000 OU, scalar_work inactive on mainnet),
+    // `new` submits the sealed shell at 200,000 OU (never devnet's 11.57M scalar_work OU!),
+    // then hits the injected RPC failure before install.
+    state.lock().unwrap().fee_minimum = 200_000;
     let interrupted = octra_sqlite()
         .args([
             "new", "prod_db", "--network", "mainnet", "--rpc", &server.url,
-            "--create-ou", "11569664", "--yes", "--json", "--wallet",
+            "--yes", "--json", "--wallet",
         ])
         .arg(&wallet)
         .env("HOME", &dir)
@@ -313,11 +321,12 @@ fn sim_sealed_mainnet_interrupted_install_recovers_via_new_resume_without_second
     assert_eq!(state.lock().unwrap().deploy_circle_submits, 1);
     assert_eq!(state.lock().unwrap().program_update_submits, 0);
 
-    // 3. Operator recovers with `new --resume` onto the SAME Circle -> 0 extra deploy_circle!
+    // 3. Operator recovers with `new --resume` onto the SAME Circle -> 0 extra deploy_circle,
+    // and both mainnet transactions sign exact 200,000 OU (0.20 OCT)!
     let resumed = octra_sqlite()
         .args([
             "new", "--resume", &circle_uri, "--rpc", &server.url,
-            "--create-ou", "11569664", "--yes", "--json", "--wallet",
+            "--yes", "--json", "--wallet",
         ])
         .arg(&wallet)
         .env("HOME", &dir)
@@ -333,6 +342,7 @@ fn sim_sealed_mainnet_interrupted_install_recovers_via_new_resume_without_second
     let res_json: Value = serde_json::from_slice(&resumed.stdout).unwrap();
     assert_eq!(res_json["ok"], true);
     assert_eq!(res_json["type"], "new_resume");
+    assert_eq!(state.lock().unwrap().submitted_ous, vec!["200000", "200000"]);
     let final_state = state.lock().unwrap();
     assert_eq!(final_state.deploy_circle_submits, 1, "must NEVER create a second Circle");
     assert_eq!(final_state.program_update_submits, 1);

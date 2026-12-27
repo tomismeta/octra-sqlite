@@ -327,14 +327,28 @@ fn code_deploy_ou_derives_scalar_work_and_blocks_silent_mainnet_spend() {
         ),
         "budget_below_minimum"
     );
-    let silent = resolve_code_deploy_ou(
-        None, "--create-ou", &mainnet_pin, "production", EXPECTED_WASM_BYTES, Some(200_000), false
-    ).unwrap_err();
-    assert_eq!(error_code(&silent), "budget_error");
-    assert!(silent.to_string().contains("11.569664 OCT"));
-
     assert_eq!(
-        resolve_code_deploy_ou(None, "--create-ou", &mainnet_pin, "production", EXPECTED_WASM_BYTES, Some(200_000), true)
+        resolve_code_deploy_ou(None, "--create-ou", &mainnet_pin, "production", EXPECTED_WASM_BYTES, Some(200_000), false)
+            .unwrap()
+            .get(),
+        200_000
+    );
+    assert_eq!(
+        error_code(
+            &resolve_code_deploy_ou(Some("100000"), "--create-ou", &mainnet_pin, "production", EXPECTED_WASM_BYTES, Some(200_000), false)
+                .unwrap_err()
+        ),
+        "budget_below_minimum"
+    );
+    assert_eq!(
+        error_code(
+            &resolve_code_deploy_ou(None, "--create-ou", &mainnet_pin, "production", EXPECTED_WASM_BYTES, Some(2_000_000), false)
+                .unwrap_err()
+        ),
+        "budget_error"
+    );
+    assert_eq!(
+        resolve_code_deploy_ou(Some("11569664"), "--create-ou", &mainnet_pin, "production", EXPECTED_WASM_BYTES, Some(200_000), true)
             .unwrap()
             .get(),
         11_569_664
@@ -458,7 +472,7 @@ fn two_step_sealed_create_enforces_balance_recovery_and_redaction() {
     let make_args = || NewArgs {
         name: Some("prod-sealed".to_string()),
         resume: None,
-        create_ou: Some("11569664".to_string()),
+        create_ou: Some("200000".to_string()),
         ou: None,
         rpc: Some("mock://mainnet".to_string()),
         network: Some("production".to_string()),

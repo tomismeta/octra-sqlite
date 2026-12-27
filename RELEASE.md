@@ -19,8 +19,10 @@ their original proof scope.
 - Implements OCE1 opening transaction signing with fail-closed
   `octra_runtimeVersion` pin verification, local `body_hash` submit checks,
   `octra_recommendedFee` & `scalar_work` budgeting (`Ou`, `FeeQuote`,
-  artifact-derived deploy/update OU, explicit mainnet spend authorization,
-  mainnet two-step sealed provisioning), network-scoped write-budget env vars
+  `11,569,664` OU devnet `scalar_work` deploy/update derivation vs `200,000` OU
+  mainnet `circle_metadata` floor with `1.0 OCT` ceiling, explicit `> 1 OCT`
+  mainnet spend guard, mainnet two-step sealed provisioning), network-scoped
+  write-budget env vars
   (`OCTRA_SQLITE_<NETWORK>_WRITE_OU`), narrow `-32005` view-busy retries,
   Circle owner vs OSW1 owner divergence checks, and
   `octra_circleProgram`/`octra_circleProgramAuth` rollback WASM recovery with

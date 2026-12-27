@@ -71,7 +71,7 @@ restore batch if storage cache is still empty:
 octra-sqlite new \
   --resume oct://mainnet/oct... \
   --rpc https://octra.network/rpc \
-  --create-ou 11569664
+  --create-ou 200000
 
 octra-sqlite restore \
   oct://mainnet/oct... \
@@ -143,13 +143,15 @@ Normal SQL writes default to `20000000` OU on devnet (devnet's `20M` standard
 (yielding `25,000,000` compute work at mainnet's `1000` work/OU rate; mainnet
 caps useful write budgets at `154,000` OU = `154,000,000` work and rejects
 devnet-sized `15,000,000` OU budgets pre-signing; devnet rejects `> 20,000,000`
-OU pre-signing). Circle creation and program upgrades derive their minimum raw
-OU from `max(network_minimum, 16 * len(code_b64))` (`11,569,664` OU /
-`11.569664 OCT` for the bundled `0.7.0` WASM under `scalar_work`); mainnet
-refuses silent `> 1 OCT` deployments unless `--create-ou` / `--ou` or
-interactive/`--yes` confirmation explicitly authorizes the spend, and mainnet
-sealed `new` uses two-step provisioning (empty sealed `deploy_circle` +
-`circle_program_update`). `new --create-ou` controls Circle creation / WASM
+OU pre-signing). Circle creation and program upgrades derive their minimum raw OU from
+`max(network_minimum, 16 * len(code_b64))` on devnet (`11,569,664` OU for the
+bundled `0.7.0` WASM where `scalar_work` is active), and from
+`max(network_minimum, 200,000)` on mainnet (`200,000` OU / `0.200000 OCT` on
+mainnet's `circle_metadata` lane where `scalar_work` is inactive and signed OU
+is charged directly, with a pinned `1.0 OCT` ceiling against rogue RPC minimum
+inflation); mainnet still refuses any silent `> 1 OCT` deployment unless
+explicitly authorized, and mainnet sealed `new` uses two-step provisioning
+(empty sealed `deploy_circle` + `circle_program_update`). `new --create-ou` controls Circle creation / WASM
 installation, `new --ou` controls initializer SQL, `upgrade --ou` controls the
 program-update transaction, and `upgrade --write-smoke --write-ou` controls
 only the optional post-upgrade smoke write.
