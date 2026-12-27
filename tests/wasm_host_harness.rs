@@ -520,12 +520,12 @@ select no_such_column from people;",
     }
 
     #[test]
-    fn sqlite_3541_engine_paths_remain_bounded_and_sqlite_native() -> Result<()> {
+    fn sqlite_3550_engine_paths_remain_bounded_and_sqlite_native() -> Result<()> {
         let mut contract = Contract::load()?;
         let version = json_response(&contract.call_query("query", &["select sqlite_version();"])?);
-        assert_eq!(version["rows"], json!([["3.54.1"]]));
+        assert_eq!(version["rows"], json!([["3.55.0"]]));
         let health = json_response(&contract.call_query("health", &[])?);
-        assert_eq!(health["engine"], "sqlite-3.54.1-in-octra-wasm-v1");
+        assert_eq!(health["engine"], "sqlite-3.55.0-in-octra-wasm-v1");
         let defaults = json_response(&contract.call_update("exec", &[
             "create table defaults(a text default (lower('HELLO'))); insert into defaults default values;"
         ])?);
@@ -1129,8 +1129,8 @@ insert into people(first_name,last_name) values ('Ada','Byron'),('Katherine','Jo
 
         let before = contract.host.borrow().kv.clone();
         let exec = json_response(&contract.call_update("exec", &[unbounded])?);
-        assert_eq!(exec["ok"], false);
-        assert_eq!(exec["error"], "exec_budget_exceeded");
+        assert_eq!(exec["ok"], false, "unexpected exec result: {exec}");
+        assert_eq!(exec["error"], "exec_budget_exceeded", "unexpected exec result: {exec}");
         assert_eq!(contract.host.borrow().kv, before);
         Ok(())
     }
@@ -1141,9 +1141,500 @@ insert into people(first_name,last_name) values ('Ada','Byron'),('Katherine','Jo
         let storage = json_response(&contract.call_query("storage_info", &[])?);
         assert_eq!(storage["max_db_pages"], 8069);
         assert_eq!(storage["max_db_file_bytes"], 33_050_624);
+        assert_eq!(storage["max_backup_chunk_pages"], 32);
         assert_eq!(storage["stable_storage_limit_bytes"], 33_554_432);
         assert_eq!(storage["query_vdbe_steps"], 5_000_000);
         assert_eq!(storage["exec_vdbe_steps"], 25_000_000);
+        Ok(())
+    }
+
+    #[test]
+    fn sqlite_3550_cte_limit_enforces_128_cap() -> Result<()> {
+        let mut contract = Contract::load()?;
+        let ok_sql = {
+            let mut ctes = Vec::new();
+            for i in 1..=16 {
+                ctes.push(format!("c{i}(x) as (select {i})"));
+            }
+            format!("with {} select x from c16;", ctes.join(", "))
+        };
+        let ok = json_response(&contract.call_query("query", &[&ok_sql])?);
+        assert_eq!(ok["ok"], true);
+        assert_eq!(ok["rows"], json!([[16]]));
+
+        let over_sql = {
+            let mut ctes = vec!["c1(x) as (select 1)".to_string()];
+            for i in 2..=10 {
+                let prev = i - 1;
+                ctes.push(format!(
+                    "c{i}(x) as (select a.x + b.x from c{prev} a, c{prev} b)"
+                ));
+            }
+            format!("with {} select x from c10;", ctes.join(", "))
+        };
+        let rejected = json_response(&contract.call_query("query", &[&over_sql])?);
+        assert_eq!(rejected["ok"], false);
+        assert_eq!(rejected["error"], "sqlite_prepare_failed");
+        assert!(
+            rejected["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("too many CTEs")),
+            "expected SQLite 3.55.0 SQLITE_LIMIT_CTES error, got {rejected}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn backup_chunk_streams_up_to_32_pages_in_one_call() -> Result<()> {
+        let mut contract = Contract::load()?;
+        let seed = "create table bulk(id integer primary key, payload text not null);
+with recursive n(x) as (values(1) union all select x + 1 from n where x < 160)
+insert into bulk(payload) select hex(zeroblob(1024)) from n;";
+        let written = json_response(&contract.call_update("exec", &[seed])?);
+        assert_eq!(written["ok"], true);
+        let storage = json_response(&contract.call_query("storage_info", &[])?);
+        let generation = storage["generation"].as_u64().unwrap();
+        let page_count = storage["page_count"].as_u64().unwrap();
+        let file_bytes = storage["file_bytes"].as_u64().unwrap();
+        assert!(page_count > 32, "need > 32 pages to verify 32-page streaming: {storage}");
+
+        // Over-cap chunk (> 32 pages) must be rejected cleanly with backup_bad_range.
+        let over_cap = json_response(&contract.call_query(
+            "backup_chunk",
+            &[&generation.to_string(), "1", "33"],
+        )?);
+        assert_eq!(over_cap["ok"], false);
+        assert_eq!(over_cap["error"], "backup_bad_range");
+
+        let mut image = Vec::new();
+        let mut start_page = 1u64;
+        let mut calls = 0usize;
+        while start_page <= page_count {
+            let chunk_pages = (page_count - start_page + 1).min(32);
+            let chunk = json_response(&contract.call_query(
+                "backup_chunk",
+                &[
+                    &generation.to_string(),
+                    &start_page.to_string(),
+                    &chunk_pages.to_string(),
+                ],
+            )?);
+            assert_eq!(chunk["ok"], true);
+            assert_eq!(chunk["chunk_pages"], chunk_pages);
+            let bytes = general_purpose::STANDARD.decode(chunk["data_b64"].as_str().unwrap())?;
+            assert_eq!(bytes.len(), chunk_pages as usize * 4096);
+            image.extend_from_slice(&bytes);
+            start_page += chunk_pages;
+            calls += 1;
+        }
+        assert_eq!(
+            calls as u64,
+            page_count.div_ceil(32),
+            "expected ceil({page_count}/32) chunk calls, got {calls}"
+        );
+        assert!(
+            calls <= 6,
+            "expected <= 6 chunk calls for {page_count} pages at 32 pages/chunk, got {calls}"
+        );
+        image.truncate(file_bytes as usize);
+        assert_eq!(&image[..16], b"SQLite format 3\0");
+
+        let backup_path = std::env::temp_dir().join(format!(
+            "octra-sqlite-backup-32p-{}-{generation}.sqlite",
+            std::process::id()
+        ));
+        fs::write(&backup_path, &image)?;
+        let integrity = ProcessCommand::new("sqlite3")
+            .arg(&backup_path)
+            .arg("pragma integrity_check;")
+            .output()?;
+        let count = ProcessCommand::new("sqlite3")
+            .arg(&backup_path)
+            .arg("select count(*) from bulk;")
+            .output()?;
+        let _ = fs::remove_file(&backup_path);
+        assert!(integrity.status.success());
+        assert_eq!(String::from_utf8_lossy(&integrity.stdout).trim(), "ok");
+        assert!(count.status.success());
+        assert_eq!(String::from_utf8_lossy(&count.stdout).trim(), "160");
+
+        let too_wide = json_response(&contract.call_query(
+            "backup_chunk",
+            &[&generation.to_string(), "1", "65"],
+        )?);
+        assert_eq!(too_wide["ok"], false);
+        assert_eq!(too_wide["error"], "backup_bad_range");
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_nul_bytes_are_rejected_in_query_and_signed_exec() -> Result<()> {
+        let mut contract = Contract::load()?;
+        let frame = call_frame("query", &["select 1;\0select 2;"]);
+        let (rc, response) = contract.call_raw_query(&frame)?;
+        assert_eq!(rc, 20);
+        assert!(response.is_none());
+
+        let (owner, owner_pubkey, db_id_bytes) = owner_fixture();
+        let mut signed = Contract::load_patched(&owner_pubkey, &db_id_bytes)?;
+        let pubkey = hex::encode(owner_pubkey);
+        let sql_with_nul = "create table t(id int);\0drop table t;";
+        // Rust OSW1 framer also rejects NUL bytes.
+        assert!(octra_sqlite::protocol::osw1::frame(&db_id_bytes, 1, "exec", sql_with_nul).is_err());
+        let sig = sign_osw1(&owner, &db_id_bytes, 1, "exec", sql_with_nul);
+        let rejected = json_response(&signed.call_update(
+            "exec",
+            &[sql_with_nul, &pubkey, "1", &sig],
+        )?);
+        assert_eq!(rejected["ok"], false);
+        assert_eq!(rejected["error"], "auth_bad_encoding");
+        Ok(())
+    }
+
+    #[test]
+    fn circle_export_host_sqlite3_dump_and_fresh_circle_restore_round_trip() -> Result<()> {
+        if ProcessCommand::new("sqlite3")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return Ok(());
+        }
+        let mut src = Contract::load()?;
+        let seed = "create table artist(id integer primary key, name text not null, bio text);
+create table log(artist_id integer not null, note text not null);
+create trigger artist_log after insert on artist begin
+  insert into log(artist_id, note) values (new.id, 'added; ok');
+end;
+insert into artist(name, bio) values ('Hokusai', 'line1;\nline2'), ('O''Keeffe', 'Santa Fe');";
+        let res = json_response(&src.call_update("exec", &[seed])?);
+        assert_eq!(res["ok"], true);
+
+        // Export raw SQLite file via 64-page backup_chunk.
+        let storage = json_response(&src.call_query("storage_info", &[])?);
+        let generation = storage["generation"].as_u64().unwrap();
+        let page_count = storage["page_count"].as_u64().unwrap();
+        let file_bytes = storage["file_bytes"].as_u64().unwrap();
+        let chunk = json_response(&src.call_query(
+            "backup_chunk",
+            &[&generation.to_string(), "1", &page_count.to_string()],
+        )?);
+        let mut image = general_purpose::STANDARD.decode(chunk["data_b64"].as_str().unwrap())?;
+        image.truncate(file_bytes as usize);
+
+        let snap = std::env::temp_dir().join(format!(
+            "octra-sqlite-roundtrip-{}.sqlite",
+            std::process::id()
+        ));
+        fs::write(&snap, &image)?;
+        let dump_out = ProcessCommand::new("sqlite3")
+            .args(["-init", "/dev/null", "-batch", "-bail", "-safe", "-readonly"])
+            .arg(&snap)
+            .arg(".dump")
+            .output()?;
+        let _ = fs::remove_file(&snap);
+        assert!(dump_out.status.success());
+        let dump_sql = String::from_utf8(dump_out.stdout)?;
+
+        // Strip only SQLite dump wrappers and replay into a brand-new Circle WASM instance.
+        let stripped = dump_sql
+            .lines()
+            .filter(|line| {
+                let lower = line.trim().to_ascii_lowercase();
+                lower != "begin transaction;"
+                    && lower != "commit;"
+                    && !lower.starts_with("pragma foreign_keys")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut dst = Contract::load()?;
+        let restored = json_response(&dst.call_update("exec", &[&stripped])?);
+        assert_eq!(restored["ok"], true, "restore failed: {restored}");
+
+        let rows_src = json_response(
+            &src.call_query("query", &["select id, name, bio from artist order by id;"])?,
+        );
+        let rows_dst = json_response(
+            &dst.call_query("query", &["select id, name, bio from artist order by id;"])?,
+        );
+        assert_eq!(rows_src["rows"], rows_dst["rows"]);
+        let logs_dst = json_response(
+            &dst.call_query("query", &["select artist_id, note from log order by artist_id;"])?,
+        );
+        assert_eq!(logs_dst["rows"], json!([[1, "added; ok"], [2, "added; ok"]]));
+        Ok(())
+    }
+
+    #[test]
+    fn v1_to_v4_migration_shrink_deletes_shrunk_v1_direct_page_keys() -> Result<()> {
+        if ProcessCommand::new("sqlite3")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return Ok(());
+        }
+        // Build a real multi-page auto_vacuum=FULL SQLite DB via host sqlite3.
+        let path = std::env::temp_dir().join(format!(
+            "octra-sqlite-v1-shrink-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        let status = ProcessCommand::new("sqlite3")
+            .args(["-init", "/dev/null", "-batch", "-bail"])
+            .arg(&path)
+            .arg(
+                "pragma page_size=4096; pragma auto_vacuum=FULL; \
+                 create table big(id integer primary key, body text); \
+                 with recursive n(x) as (values(1) union all select x+1 from n where x < 40) \
+                 insert into big(body) select hex(zeroblob(512)) from n;",
+            )
+            .status()?;
+        assert!(status.success());
+        let raw = fs::read(&path)?;
+        let _ = fs::remove_file(&path);
+        assert_eq!(raw.len() % 4096, 0);
+        let initial_pages = raw.len() / 4096;
+        assert!(initial_pages >= 6, "expected >=6 pages, got {initial_pages}");
+
+        // Populate a Circle KV store in legacy OSQLVFS1 direct-page layout.
+        let mut contract = Contract::load()?;
+        {
+            let mut host = contract.host.borrow_mut();
+            let mut meta = Vec::with_capacity(20);
+            meta.extend_from_slice(b"OSQLVFS1");
+            meta.extend_from_slice(&4096u32.to_be_bytes());
+            meta.extend_from_slice(&(raw.len() as u64).to_be_bytes());
+            host.kv.insert(b"octra.sqlite.vfs.v1.meta".to_vec(), meta);
+            for (idx, page) in raw.chunks_exact(4096).enumerate() {
+                let key = format!("octra.sqlite.vfs.v1.page.{:08x}", idx + 1);
+                host.kv.insert(key.into_bytes(), page.to_vec());
+            }
+        }
+
+        // Drop the big table inside Circle WASM: auto_vacuum=FULL calls octra_truncate,
+        // shrinking the file while migrating V1 -> V4. Every shrunk V1 direct-page key
+        // above new_page_count MUST be deleted by gc_replaced_pages.
+        let shrunk = json_response(&contract.call_update("exec", &["drop table big;"])?);
+        assert_eq!(shrunk["ok"], true, "shrink exec failed: {shrunk}");
+        let storage = json_response(&contract.call_query("storage_info", &[])?);
+        assert_eq!(storage["meta_version"], 4);
+        let new_pages = storage["page_count"].as_u64().unwrap() as usize;
+        assert!(
+            new_pages < initial_pages,
+            "expected shrink from {initial_pages} pages, got {new_pages}"
+        );
+        let kv = &contract.host.borrow().kv;
+        for page_no in (new_pages + 1)..=initial_pages {
+            let key = format!("octra.sqlite.vfs.v1.page.{page_no:08x}");
+            assert!(
+                !kv.contains_key(key.as_bytes()),
+                "shrunk legacy V1 page key {key} leaked in KV and could resurrect on sparse regrow"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn partial_kv_orphans_from_failed_write_do_not_corrupt_subsequent_different_write_or_backup()
+    -> Result<()> {
+        let mut contract = Contract::load()?;
+        let init = json_response(&contract.call_update(
+            "exec",
+            &["create table keep(id integer primary key, v text); insert into keep(v) values ('gen1');"],
+        )?);
+        assert_eq!(init["ok"], true);
+        let s1 = json_response(&contract.call_query("storage_info", &[])?);
+        let g1 = s1["generation"].as_u64().unwrap();
+        let p1 = s1["page_count"].as_u64().unwrap();
+        let bk1_before = json_response(&contract.call_query(
+            "backup_chunk",
+            &[&g1.to_string(), "1", &p1.to_string()],
+        )?);
+        assert_eq!(bk1_before["ok"], true);
+
+        // Fail persist_meta during a write that modifies `keep`: leaves real gen-2 page + manifest orphans in KV.
+        contract.host.borrow_mut().fail_put_key_contains =
+            Some("octra.sqlite.vfs.v1.meta".to_string());
+        let failed = json_response(&contract.call_update(
+            "exec",
+            &["update keep set v = 'CORRUPT_ORPHAN';"],
+        )?);
+        assert_eq!(failed["ok"], false);
+        contract.host.borrow_mut().fail_put_key_contains = None;
+
+        // Generation 1 snapshot and backup_chunk must remain bit-for-bit identical despite orphans.
+        let bk1_after = json_response(&contract.call_query(
+            "backup_chunk",
+            &[&g1.to_string(), "1", &p1.to_string()],
+        )?);
+        assert_eq!(bk1_after["data_b64"], bk1_before["data_b64"]);
+        let check1 = json_response(&contract.call_query("query", &["select v from keep;"])?);
+        assert_eq!(check1["rows"], json!([["gen1"]]));
+
+        // Now run a DIFFERENT write at generation 2 (creating a separate table, not touching `keep` data).
+        let g2_exec = json_response(&contract.call_update(
+            "exec",
+            &["create table other(k integer); insert into other values (77);"],
+        )?);
+        assert_eq!(g2_exec["ok"], true);
+        let keep_rows = json_response(&contract.call_query("query", &["select v from keep;"])?);
+        assert_eq!(keep_rows["rows"], json!([["gen1"]]));
+        let other_rows = json_response(&contract.call_query("query", &["select k from other;"])?);
+        assert_eq!(other_rows["rows"], json!([[77]]));
+
+        // Stale gen-1 backup_chunk now fails closed with backup_generation_changed.
+        let stale = json_response(&contract.call_query(
+            "backup_chunk",
+            &[&g1.to_string(), "1", &p1.to_string()],
+        )?);
+        assert_eq!(stale["ok"], false);
+        assert_eq!(stale["error"], "backup_generation_changed");
+        Ok(())
+    }
+
+    #[test]
+    fn libsodium_ref10_verifier_enforces_strict_canonical_and_small_order_policy() -> Result<()> {
+        // Ed25519 group order L in little-endian:
+        // 2^252 + 27742317777372353535851937790883648493
+        const ED25519_L: [u8; 32] = [
+            0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58,
+            0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+        ];
+        // Small-order Curve25519 torsion points (identity, order 2, order 4, order 8)
+        // plus a non-canonical field encoding (y = 2^255 - 19 -> p = 0xeded...7f).
+        let rejected_points: [[u8; 32]; 5] = [
+            // Identity (0, 1)
+            [
+                0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+            // Order-2 point (0, -1)
+            [
+                0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+            ],
+            // Order-4 point
+            [
+                0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+            // Order-8 point
+            [
+                0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f,
+                0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67, 0x0f,
+                0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6,
+                0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac, 0x03, 0x7a,
+            ],
+            // Non-canonical encoding y = p (2^255 - 19)
+            [
+                0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+            ],
+        ];
+
+        let (owner, owner_pubkey, db_id) = owner_fixture();
+        let mut contract = Contract::load_patched(&owner_pubkey, &db_id)?;
+        let pk_hex = hex::encode(owner_pubkey);
+        let sql = "create table strict_ed(id integer primary key, v text);";
+        let valid_sig_hex = sign_osw1(&owner, &db_id, 1, "exec", sql);
+        let valid_sig = hex::decode(&valid_sig_hex)?;
+
+        // 1. Non-canonical scalar S' = S + L must be rejected even though S' ≡ S (mod L).
+        let mut malleable_sig = valid_sig.clone();
+        let mut carry = 0u16;
+        for i in 0..32 {
+            let sum = u16::from(malleable_sig[32 + i]) + u16::from(ED25519_L[i]) + carry;
+            malleable_sig[32 + i] = (sum & 0xff) as u8;
+            carry = sum >> 8;
+        }
+        assert_eq!(carry, 0, "S + L fits in 256 bits");
+        let malleable_res = json_response(&contract.call_update(
+            "exec",
+            &[sql, &pk_hex, "1", &hex::encode(&malleable_sig)],
+        )?);
+        assert_eq!(malleable_res["ok"], false);
+        assert_eq!(malleable_res["error"], "auth_bad_signature");
+
+        // 2. Small-order / non-canonical R points in signature must be rejected.
+        for bad_r in rejected_points {
+            let mut sig = valid_sig.clone();
+            sig[..32].copy_from_slice(&bad_r);
+            let res = json_response(&contract.call_update(
+                "exec",
+                &[sql, &pk_hex, "1", &hex::encode(&sig)],
+            )?);
+            assert_eq!(res["ok"], false);
+            assert_eq!(res["error"], "auth_bad_signature");
+        }
+
+        // 3. Bit flips in R and S must be rejected without touching storage.
+        for bit_byte in [0usize, 15, 31, 32, 47, 63] {
+            let mut flipped = valid_sig.clone();
+            flipped[bit_byte] ^= 0x01;
+            let res = json_response(&contract.call_update(
+                "exec",
+                &[sql, &pk_hex, "1", &hex::encode(&flipped)],
+            )?);
+            assert_eq!(res["ok"], false);
+            assert_eq!(res["error"], "auth_bad_signature");
+        }
+        assert!(contract.host.borrow().kv.is_empty());
+
+        // 4. Genuine ed25519-dalek signature succeeds and advances sequence.
+        let ok = json_response(&contract.call_update("exec", &[sql, &pk_hex, "1", &valid_sig_hex])?);
+        assert_eq!(ok["ok"], true);
+
+        // 5. Differential parity across 12 diverse SQL payloads signed by ed25519-dalek.
+        for seq in 2u64..=13 {
+            let stmt = format!("insert into strict_ed values ({seq}, 'row-{seq}-✓-\"quoted\"');");
+            let sig_hex = sign_osw1(&owner, &db_id, seq, "exec", &stmt);
+            let res = json_response(&contract.call_update(
+                "exec",
+                &[&stmt, &pk_hex, &seq.to_string(), &sig_hex],
+            )?);
+            assert_eq!(res["ok"], true, "seq={seq} failed: {res}");
+        }
+        let cnt = json_response(&contract.call_query("query", &["select count(*) from strict_ed;"])?);
+        assert_eq!(cnt["rows"], json!([[12]]));
+
+        // 6. Small-order and non-canonical owner public keys must be rejected even against a
+        //    mathematically satisfying cofactored forgery (R = 1*B, S = 1):
+        //    for identity A = (0, 1), S*B == R + k*A holds identically without cofactor, and
+        //    for all 8 small-order points, [8]*S*B == [8]*R + [8]*k*A holds identically.
+        //    Only strict small-order/canonical public-key rejection stops this signature.
+        const ED25519_BASEPOINT_B: [u8; 32] = [
+            0x58, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+            0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+            0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+            0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+        ];
+        let mut cofactored_forgery = [0u8; 64];
+        cofactored_forgery[..32].copy_from_slice(&ED25519_BASEPOINT_B);
+        cofactored_forgery[32] = 1; // S = 1 => S*B == 1*B == R
+        let cofactored_forgery_hex = hex::encode(cofactored_forgery);
+        for bad_pk in rejected_points {
+            let mut bad_contract = Contract::load_patched(&bad_pk, &db_id)?;
+            let bad_pk_hex = hex::encode(bad_pk);
+            let res = json_response(&bad_contract.call_update(
+                "exec",
+                &[
+                    "create table nope(id int);",
+                    &bad_pk_hex,
+                    "1",
+                    &cofactored_forgery_hex,
+                ],
+            )?);
+            assert_eq!(res["ok"], false);
+            assert_eq!(res["error"], "auth_bad_signature");
+            assert!(bad_contract.host.borrow().kv.is_empty());
+        }
         Ok(())
     }
 }

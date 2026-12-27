@@ -18,6 +18,9 @@ small SQLite VFS whose durable file is Circle key-value storage.
 - Octra stable-storage limit: `33554432` key-plus-value bytes (`33.55 MB`)
 - Legacy VFS read slots: `8192` pages
 - Max dirty pages per `exec`: `1024`
+- Max `backup_chunk` pages per view: `32` (automatic client halving fallback
+  `32 -> 16 -> 8` for older Circles and constrained RPCs)
+- Max CTE cursor limit (`SQLITE_LIMIT_CTES`): `128`
 
 The metadata record stores the durable main-file size, active generation, and
 last accepted owner write sequence. Pages are always stored as fixed 4096-byte
@@ -87,10 +90,11 @@ last:
 The manifest value is an array of big-endian `u64` generation numbers, one per
 logical page in the durable SQLite file. This keeps successful commits sparse:
 an update writes dirty pages, one manifest, and metadata. After metadata
-promotion, replaced physical page versions and the previous manifest are deleted
-best-effort, so steady-state storage stays bounded to one live physical value per
-logical page plus one manifest. Existing `OSQLVFS3` databases remain readable;
-the next successful write promotes them to `OSQLVFS4`.
+promotion, replaced or shrunk physical page versions (including shrunk legacy
+`OSQLVFS1` direct-page keys) and the previous manifest are deleted best-effort,
+so steady-state storage stays bounded to one live physical value per logical
+page plus one manifest. Existing `OSQLVFS1`–`OSQLVFS3` databases remain
+readable; the next successful write promotes them to `OSQLVFS4`.
 
 ## Read Path
 

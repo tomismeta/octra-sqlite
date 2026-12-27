@@ -1,354 +1,323 @@
-use anyhow::{Context, Result, anyhow, bail};
-use rustyline::error::ReadlineError;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::Instant;
-
-use crate::client::{
-    config_path,
-    raw::{Session, program_info, query_typed, view},
-};
-
-use super::output::{OutputMode, dim, format_json, format_result, strong, write_text};
+use super::context::AccessPolicy;
+use super::error::{CliError, CliResult, ResultExt, coded_error, error_hint};
+use super::output::{OutputMode, format_query_result, write_text};
 use super::portability::{
-    backup_database, dump_database, execute_sql_script_with_progress_ou, fullschema_database,
-    import_csv_with_ou, sql_string_literal,
+    ScriptExecMode, backup_database, dump_database, execute_sql_script, fullschema_database,
+    import_csv_with_ou, is_sql_statement_complete, sql_string_literal,
 };
-use super::{
-    BackupSummary, SqlRunOptions, error_hint, format_schema_result, linked_circle, print_field,
-    resolve_write_ou_arg, run_one_sql_to, verify,
-};
+use super::sql::{SqlRunOptions, format_schema_query_result, run_one_sql_to};
+use super::{BackupSummary, print_field, resolve_write_ou_for_network};
+use crate::client::{Database, Transport};
+use std::fs;
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 
-struct ShellState {
-    session: Session,
+struct ShellState<T: Transport> {
+    db: Database<T>,
     mode: OutputMode,
     headers: bool,
-    timer: bool,
+    access: AccessPolicy,
     output: Option<PathBuf>,
-    once_output: Option<PathBuf>,
     write_ou: Option<String>,
+    explorer_base: Option<String>,
 }
 
-pub(super) fn run_dot_command(
-    session: Session,
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_dot_command<T: Transport>(
+    db: Database<T>,
     mode: OutputMode,
     headers: bool,
+    access: AccessPolicy,
     output: Option<&Path>,
     line: &str,
     write_ou: Option<&str>,
-) -> Result<bool> {
+    explorer_base: Option<&str>,
+) -> CliResult<bool> {
     let mut state = ShellState {
-        session,
+        db,
         mode,
         headers,
-        timer: false,
+        access,
         output: output.map(Path::to_path_buf),
-        once_output: None,
         write_ou: write_ou.map(str::to_string),
+        explorer_base: explorer_base.map(str::to_string),
     };
     handle_dot_command(&mut state, line)
 }
 
-pub(super) fn run_shell(
-    session: Session,
+pub(super) fn run_shell<T: Transport>(
+    db: Database<T>,
     mode: OutputMode,
+    access: AccessPolicy,
     write_ou: Option<String>,
-) -> Result<()> {
-    println!(
-        "{}",
-        strong(format!("SQLite on Octra ({})", session.target().network))
-    );
-    print_field(
-        "circle",
-        linked_circle(&session.target().network, &session.target().circle),
-    );
-    print_field("wallet", session.caller());
-    println!("{}", dim("type .help for usage"));
+    explorer_base: Option<String>,
+) -> CliResult<()> {
+    let interactive = io::stdin().is_terminal();
+    if interactive {
+        println!("SQLite on Octra ({})", db.target().network);
+        print_field("circle", &db.target().circle);
+        print_field("wallet", db.caller());
+        if access.is_read_only() {
+            print_field("access", "read-only");
+        }
+        println!("type .help for usage");
+    }
     let mut state = ShellState {
-        session,
+        db,
         mode,
         headers: true,
-        timer: false,
+        access,
         output: None,
-        once_output: None,
         write_ou,
+        explorer_base,
     };
-    let mut editor = rustyline::DefaultEditor::new()?;
-    let history_path = shell_history_path()?;
-    let _ = editor.load_history(&history_path);
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let mut line = String::new();
     let mut buffer = String::new();
     loop {
-        let prompt = if buffer.trim().is_empty() {
-            "sqlite> "
-        } else {
-            "   ...> "
-        };
-        let line = match editor.readline(prompt) {
-            Ok(line) => line,
-            Err(ReadlineError::Interrupted | ReadlineError::Eof) => break,
-            Err(error) => return Err(error.into()),
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+        if interactive {
+            let prompt = if buffer.trim().is_empty() {
+                "sqlite> "
+            } else {
+                "   ...> "
+            };
+            print!("{prompt}");
+            io::stdout().flush()?;
         }
-        let _ = editor.add_history_entry(line.as_str());
-        if buffer.trim().is_empty() && trimmed.starts_with('.') {
-            if handle_dot_command(&mut state, trimmed)? {
-                break;
-            }
-            continue;
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
         }
-        buffer.push_str(&line);
-        buffer.push('\n');
-        if trimmed.ends_with(';') {
-            let sql = buffer.trim().to_string();
-            buffer.clear();
-            let started = Instant::now();
-            let output = take_command_output(&mut state);
-            if let Err(error) = run_one_sql_to(
-                &state.session,
-                &sql,
-                SqlRunOptions {
-                    mode: state.mode,
-                    headers: state.headers,
-                    output: output.as_deref(),
-                    read_only: false,
-                    trace_rpc_json: None,
-                    write_ou: state.write_ou.as_deref(),
-                },
-            ) {
-                eprintln!("error: {error:#}");
-                if let Some(hint) = error_hint(&error) {
-                    eprintln!("hint: {hint}");
-                }
-            }
-            if state.timer {
-                println!("Run Time: real {:.3}", started.elapsed().as_secs_f64());
-            }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if process_shell_line(&mut state, &mut buffer, trimmed) {
+            break;
         }
     }
-    let _ = editor.save_history(&history_path);
     Ok(())
 }
 
-fn shell_history_path() -> Result<PathBuf> {
-    let path = config_path()?.with_file_name("sqlite_history");
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+fn process_shell_line<T: Transport>(
+    state: &mut ShellState<T>,
+    buffer: &mut String,
+    line: &str,
+) -> bool {
+    let trimmed = line.trim();
+    if buffer.trim().is_empty() {
+        if trimmed.is_empty() {
+            return false;
+        }
+        if trimmed.starts_with('.') {
+            match handle_dot_command(state, trimmed) {
+                Ok(should_exit) => return should_exit,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    if let Some(hint) = error_hint(&error) {
+                        eprintln!("hint: {hint}");
+                    }
+                    return false;
+                }
+            }
+        }
     }
-    Ok(path)
+    buffer.push_str(line);
+    buffer.push('\n');
+    if is_sql_statement_complete(buffer) {
+        let sql = buffer.trim().to_string();
+        buffer.clear();
+        if let Err(error) = run_one_sql_to(
+            &state.db,
+            &sql,
+            SqlRunOptions {
+                mode: state.mode,
+                headers: state.headers,
+                output: state.output.as_deref(),
+                access: state.access,
+                trace_rpc_json: None,
+                write_ou: state.write_ou.as_deref(),
+                explorer_base: state.explorer_base.as_deref(),
+            },
+        ) {
+            eprintln!("error: {error}");
+            if let Some(hint) = error_hint(&error) {
+                eprintln!("hint: {hint}");
+            }
+        }
+    }
+    false
 }
 
-fn handle_dot_command(state: &mut ShellState, line: &str) -> Result<bool> {
+/// 14-command SQLite shell surface.
+fn handle_dot_command<T: Transport>(state: &mut ShellState<T>, line: &str) -> CliResult<bool> {
     let parts = parse_dot_parts(line)?;
     let cmd = parts.first().map(String::as_str).unwrap_or("");
     let args = &parts[1..];
     match cmd {
-        ".quit" | ".exit" => return Ok(true),
+        ".quit" => return Ok(true),
         ".help" => print_help(),
+        ".open" => {
+            let target = args
+                .first()
+                .map(String::as_str)
+                .ok_or_else(|| CliError::msg("usage: .open DATABASE"))?;
+            state.db = state.db.open_other(target)?;
+            if let Some(prev_ou) = state.write_ou.take() {
+                eprintln!(
+                    "note: cleared previous --ou {prev_ou} on .open; writes now use {} default OU",
+                    state.db.target().network
+                );
+            }
+            print_field("circle", &state.db.target().circle);
+        }
+        ".show" => print_shell_show(state),
         ".mode" => {
             let mode = args
                 .first()
                 .map(String::as_str)
-                .ok_or_else(|| anyhow!("usage: .mode box|table|list|json|line|csv"))?;
+                .ok_or_else(|| CliError::msg("usage: .mode box|table|list|json|line|csv"))?;
             state.mode = match mode {
                 "box" | "table" => OutputMode::Table,
                 "list" => OutputMode::List,
                 "json" => OutputMode::Json,
                 "line" => OutputMode::Line,
                 "csv" => OutputMode::Csv,
-                _ => bail!("unknown mode {mode}"),
+                _ => return Err(CliError::msg(format!("unknown mode {mode}"))),
             };
         }
         ".headers" => {
             let value = args
                 .first()
                 .map(String::as_str)
-                .ok_or_else(|| anyhow!("usage: .headers on|off"))?;
+                .ok_or_else(|| CliError::msg("usage: .headers on|off"))?;
             state.headers = match value {
                 "on" => true,
                 "off" => false,
-                _ => bail!("usage: .headers on|off"),
+                _ => return Err(CliError::msg("usage: .headers on|off")),
             };
         }
         ".tables" => {
-            let result = query_typed(
-                &state.session,
-                "select name from sqlite_master where type='table' order by name;",
-            )?;
-            let output = take_command_output(state);
+            let result = state
+                .db
+                .query("select name from sqlite_master where type='table' order by name;")?;
             write_text(
-                output.as_deref(),
-                &format_result(&result, state.mode, state.headers)?,
+                state.output.as_deref(),
+                &format_query_result(&result, state.mode, state.headers)?,
             )?;
         }
         ".schema" => {
             let sql = if let Some(name) = args.first() {
+                let lit = sql_string_literal(name)?;
                 format!(
-                    "select type, name, sql from sqlite_master where sql is not null and (name = {} or tbl_name = {}) order by type, name;",
-                    sql_string_literal(name),
-                    sql_string_literal(name)
+                    "select type, name, sql from sqlite_master where sql is not null and (name = {lit} or tbl_name = {lit}) order by type, name;"
                 )
             } else {
                 "select type, name, sql from sqlite_master where sql is not null and type in ('table','view','index','trigger') order by type, name;".to_string()
             };
-            let result = query_typed(&state.session, &sql)?;
-            let output = take_command_output(state);
-            write_text(output.as_deref(), &format_schema_result(&result)?)?;
-        }
-        ".show" => print_shell_show(state),
-        ".databases" => print_current_database(&state.session),
-        ".storage" => write_text(
-            take_command_output(state).as_deref(),
-            &format_json(&view(&state.session, "storage_info", vec![])?)?,
-        )?,
-        ".circle" => write_text(
-            take_command_output(state).as_deref(),
-            &format_json(&program_info(&state.session)?)?,
-        )?,
-        ".wallet" => {
-            println!("{}", state.session.caller());
-            if let Some(path) = state.session.wallet_path() {
-                print_field("wallet", path.display().to_string());
-            }
-        }
-        ".verify" => verify(&state.session, None, false, None, false, false)?,
-        ".backup" => {
-            let path = backup_path_from_args(args)?;
-            let summary = backup_database(&state.session, &path)?;
-            print_backup_summary(&summary);
-        }
-        ".save" => {
-            let path = save_path_from_args(args)?;
-            let summary = backup_database(&state.session, &path)?;
-            print_backup_summary(&summary);
-        }
-        ".dump" => {
-            let output = take_command_output(state);
-            write_text(output.as_deref(), &dump_database(&state.session, args)?)?;
-        }
-        ".read" => {
-            let path = args.first().ok_or_else(|| anyhow!("usage: .read FILE"))?;
-            reject_shell_pipe_arg(path, ".read")?;
-            let sql = fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
-            let write_ou = resolve_write_ou_arg(state.write_ou.as_deref())?;
-            execute_sql_script_with_progress_ou(&state.session, &sql, false, &write_ou, |_| {})?;
-        }
-        ".import" => {
-            let (path, table, skip) = import_args(args)?;
-            let write_ou = resolve_write_ou_arg(state.write_ou.as_deref())?;
-            let inserted =
-                import_csv_with_ou(&state.session, &path, &table, skip, Some(&write_ou))?;
-            print_field("imported", format!("{inserted} rows"));
+            let result = state.db.query(&sql)?;
+            write_text(
+                state.output.as_deref(),
+                &format_schema_query_result(&result)?,
+            )?;
         }
         ".indexes" => {
             let sql = if let Some(table) = args.first() {
                 format!(
                     "select name from sqlite_master where type='index' and tbl_name = {} order by name;",
-                    sql_string_literal(table)
+                    sql_string_literal(table)?
                 )
             } else {
                 "select name from sqlite_master where type='index' order by name;".to_string()
             };
-            let result = query_typed(&state.session, &sql)?;
-            let output = take_command_output(state);
+            let result = state.db.query(&sql)?;
             write_text(
-                output.as_deref(),
-                &format_result(&result, state.mode, state.headers)?,
+                state.output.as_deref(),
+                &format_query_result(&result, state.mode, state.headers)?,
             )?;
         }
         ".fullschema" => {
-            let output = take_command_output(state);
-            write_text(output.as_deref(), &fullschema_database(&state.session)?)?;
+            write_text(state.output.as_deref(), &fullschema_database(&state.db)?)?;
         }
-        ".timer" => {
-            let value = args
-                .first()
-                .map(String::as_str)
-                .ok_or_else(|| anyhow!("usage: .timer on|off"))?;
-            state.timer = match value {
-                "on" => true,
-                "off" => false,
-                _ => bail!("usage: .timer on|off"),
-            };
+        ".backup" => {
+            let path = backup_path_from_args(args)?;
+            let summary = backup_database(&state.db, &path)?;
+            print_backup_summary(&summary);
         }
-        ".output" => {
-            let Some(value) = args.first() else {
-                state.output = None;
-                return Ok(false);
-            };
-            reject_shell_pipe_arg(value, ".output")?;
-            if value == "stdout" || value == "off" {
-                state.output = None;
-            } else {
-                fs::write(value, "").with_context(|| format!("opening output {value}"))?;
-                state.output = Some(PathBuf::from(value));
+        ".dump" => {
+            write_text(state.output.as_deref(), &dump_database(&state.db, args)?)?;
+        }
+        ".read" => {
+            if state.access.is_read_only() {
+                return Err(coded_error(
+                    "read_only",
+                    "read_only: .read is disabled in read-only mode",
+                ));
             }
-        }
-        ".once" => {
-            let value = args.first().ok_or_else(|| anyhow!("usage: .once FILE"))?;
-            if value.starts_with('-') {
-                bail!(".once options are not supported");
-            }
-            reject_shell_pipe_arg(value, ".once")?;
-            fs::write(value, "").with_context(|| format!("opening output {value}"))?;
-            state.once_output = Some(PathBuf::from(value));
-        }
-        ".open" => {
-            let target = args
+            let path = args
                 .first()
-                .map(String::as_str)
-                .ok_or_else(|| anyhow!("usage: .open DATABASE"))?;
-            state.session = state.session.open_database(target)?;
-            print_field(
-                "circle",
-                linked_circle(
-                    &state.session.target().network,
-                    &state.session.target().circle,
-                ),
-            );
+                .ok_or_else(|| CliError::msg("usage: .read FILE"))?;
+            reject_shell_pipe_arg(path, ".read")?;
+            let sql = fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
+            let write_ou = resolve_write_ou_for_network(
+                state.write_ou.as_deref(),
+                &state.db.target().network,
+                state.db.network_pin(),
+            )?;
+            execute_sql_script(
+                &state.db,
+                &sql,
+                ScriptExecMode::Normal { no_wait: false },
+                write_ou,
+                false,
+                |_| {},
+            )?;
         }
-        _ => bail!("unknown command {cmd}; try .help"),
+        ".import" => {
+            if state.access.is_read_only() {
+                return Err(coded_error(
+                    "read_only",
+                    "read_only: .import is disabled in read-only mode",
+                ));
+            }
+            let (path, table, skip) = import_args(args)?;
+            let write_ou = resolve_write_ou_for_network(
+                state.write_ou.as_deref(),
+                &state.db.target().network,
+                state.db.network_pin(),
+            )?;
+            let inserted = import_csv_with_ou(&state.db, &path, &table, skip, write_ou)?;
+            print_field("imported", format!("{inserted} rows"));
+        }
+        _ => {
+            return Err(CliError::msg(format!(
+                "unknown command {cmd}; try .help"
+            )));
+        }
     }
     Ok(false)
 }
 
 fn print_help() {
-    println!("SQL:");
-    println!("  create table ...;    create tables with SQLite SQL");
-    println!("  select ...;          query rows with SQLite SQL");
-    println!("  insert/update/delete write rows with SQLite SQL");
-    println!();
-    println!("SQLite commands:");
-    println!("  .backup ?DB? FILE    back up main database to a SQLite file");
-    println!("  .save FILE           save main database to a SQLite file");
-    println!("  .dump ?OBJECTS?      render SQL text for the database or table");
-    println!("  .import --csv FILE TABLE");
-    println!("                      import CSV rows into TABLE");
-    println!("  .indexes ?TABLE?     list indexes");
-    println!("  .fullschema          show SQLite .fullschema output");
-    println!("  .tables              list tables");
-    println!("  .schema ?TABLE?      show schema");
-    println!("  .databases           show the current main database URI");
-    println!("  .open DATABASE       switch database name, Circle ID, or oct:// URI");
-    println!("  .read FILE           execute SQL from a file");
-    println!("  .mode MODE           MODE is box, table, list, json, line, or csv");
-    println!("  .headers on|off      show or hide column headers");
-    println!("  .timer on|off        show query timing");
-    println!("  .output ?FILE?       redirect output; no FILE restores stdout");
-    println!("  .once FILE           redirect the next command only");
-    println!("  .show                show shell settings");
-    println!("  .quit                exit");
-    println!();
-    println!("Octra commands:");
-    println!("  .storage             show SQLite page storage info");
-    println!("  .circle              show Circle program metadata");
-    println!("  .wallet              show active wallet address");
-    println!("  .verify              verify live Circle SQLite status");
+    println!(
+        "SQL:\n  select/insert/update/delete/create ...;\n\n\
+         Commands:\n  \
+         .help                  show this help\n  \
+         .quit                  exit shell\n  \
+         .open DATABASE         switch database name, Circle ID, or oct:// URI\n  \
+         .show                  show current target and shell settings\n  \
+         .mode MODE             box, table, list, json, line, or csv\n  \
+         .headers on|off        show or hide column headers\n  \
+         .tables                list tables\n  \
+         .schema ?TABLE?        show schema\n  \
+         .indexes ?TABLE?       list indexes\n  \
+         .fullschema            show full SQLite schema via local snapshot\n  \
+         .read FILE             execute SQL script from FILE\n  \
+         .import --csv [--skip N] FILE TABLE\n                         import CSV rows into TABLE\n  \
+         .backup ?main? FILE    back up main database to a SQLite file\n  \
+         .dump ?OBJECTS?        render SQL text for the database or table"
+    );
 }
 
-pub(super) fn parse_dot_parts(line: &str) -> Result<Vec<String>> {
+pub(super) fn parse_dot_parts(line: &str) -> CliResult<Vec<String>> {
     let mut parts = Vec::new();
     let mut current = String::new();
     let mut chars = line.trim().chars().peekable();
@@ -378,7 +347,7 @@ pub(super) fn parse_dot_parts(line: &str) -> Result<Vec<String>> {
         }
     }
     if quote.is_some() {
-        bail!("unterminated quoted dot-command argument");
+        return Err(CliError::msg("unterminated quoted dot-command argument"));
     }
     if !current.is_empty() {
         parts.push(current);
@@ -386,35 +355,27 @@ pub(super) fn parse_dot_parts(line: &str) -> Result<Vec<String>> {
     Ok(parts)
 }
 
-fn take_command_output(state: &mut ShellState) -> Option<PathBuf> {
-    state.once_output.take().or_else(|| state.output.clone())
-}
-
-pub(super) fn backup_path_from_args(args: &[String]) -> Result<PathBuf> {
+pub(super) fn backup_path_from_args(args: &[String]) -> CliResult<PathBuf> {
     match args {
         [file] => Ok(PathBuf::from(file)),
         [db, file] if db == "main" => Ok(PathBuf::from(file)),
-        [db, _] => bail!("only .backup main FILE is supported; got database {db}"),
-        _ => bail!("usage: .backup ?main? FILE"),
+        [db, _] => Err(CliError::msg(format!(
+            "only .backup main FILE is supported; got database {db}"
+        ))),
+        _ => Err(CliError::msg("usage: .backup ?main? FILE")),
     }
 }
 
-pub(super) fn save_path_from_args(args: &[String]) -> Result<PathBuf> {
-    match args {
-        [file] => Ok(PathBuf::from(file)),
-        [option, _] if option.starts_with('-') => bail!(".save options are not supported"),
-        _ => bail!("usage: .save FILE"),
-    }
-}
-
-pub(super) fn reject_shell_pipe_arg(value: &str, command: &str) -> Result<()> {
+pub(super) fn reject_shell_pipe_arg(value: &str, command: &str) -> CliResult<()> {
     if value.starts_with('|') {
-        bail!("{command} shell pipes are intentionally unsupported");
+        return Err(CliError::msg(format!(
+            "{command} shell pipes are intentionally unsupported"
+        )));
     }
     Ok(())
 }
 
-pub(super) fn import_args(args: &[String]) -> Result<(PathBuf, String, usize)> {
+pub(super) fn import_args(args: &[String]) -> CliResult<(PathBuf, String, usize)> {
     let mut csv = false;
     let mut skip = 0usize;
     let mut positional = Vec::new();
@@ -428,11 +389,13 @@ pub(super) fn import_args(args: &[String]) -> Result<(PathBuf, String, usize)> {
             "--skip" => {
                 let value = args
                     .get(index + 1)
-                    .ok_or_else(|| anyhow!("usage: .import --csv --skip N FILE TABLE"))?;
+                    .ok_or_else(|| CliError::msg("usage: .import --csv --skip N FILE TABLE"))?;
                 skip = value.parse::<usize>().context("parsing .import --skip")?;
                 index += 2;
             }
-            value if value.starts_with('-') => bail!("unsupported .import option {value}"),
+            value if value.starts_with('-') => {
+                return Err(CliError::msg(format!("unsupported .import option {value}")));
+            }
             value => {
                 positional.push(value.to_string());
                 index += 1;
@@ -440,10 +403,10 @@ pub(super) fn import_args(args: &[String]) -> Result<(PathBuf, String, usize)> {
         }
     }
     if !csv {
-        bail!("only .import --csv FILE TABLE is supported");
+        return Err(CliError::msg("only .import --csv FILE TABLE is supported"));
     }
     if positional.len() != 2 {
-        bail!("usage: .import --csv [--skip N] FILE TABLE");
+        return Err(CliError::msg("usage: .import --csv [--skip N] FILE TABLE"));
     }
     reject_shell_pipe_arg(&positional[0], ".import")?;
     Ok((PathBuf::from(&positional[0]), positional[1].clone(), skip))
@@ -461,97 +424,114 @@ fn print_backup_summary(summary: &BackupSummary) {
     print_field("sha256", &summary.sha256);
 }
 
-fn print_current_database(session: &Session) {
-    println!("seq  name  file");
-    println!("{}", dim("---  ----  ----"));
-    println!("0    main  {}", session.target().raw);
-}
-
-fn print_shell_show(state: &ShellState) {
-    print_field("database", &state.session.target().raw);
+fn print_shell_show<T: Transport>(state: &ShellState<T>) {
+    print_field("database", &state.db.target().raw);
+    print_field("circle", &state.db.target().circle);
+    print_field("network", &state.db.target().network);
+    print_field("rpc", crate::client::redact_rpc_url(state.db.rpc()));
+    print_field("wallet", state.db.caller());
     print_field(
-        "circle",
-        linked_circle(
-            &state.session.target().network,
-            &state.session.target().circle,
-        ),
+        "access",
+        if state.access.is_read_only() {
+            "read-only"
+        } else {
+            "read-write"
+        },
     );
-    print_field("network", &state.session.target().network);
-    print_field("rpc", state.session.rpc());
-    print_field("wallet", state.session.caller());
     print_field("mode", state.mode.name());
     print_field("headers", if state.headers { "on" } else { "off" });
-    print_field("timer", if state.timer { "on" } else { "off" });
-    print_field(
-        "output",
-        state
-            .output
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "stdout".to_string()),
-    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::{ClientBuilder, Error as ClientError, ErrorKind, SecretKey};
+    use serde_json::Value;
 
-    #[test]
-    fn backup_and_save_args_are_sqlite_shaped() {
-        assert_eq!(
-            backup_path_from_args(&["backup.sqlite".to_string()]).unwrap(),
-            PathBuf::from("backup.sqlite")
-        );
-        assert_eq!(
-            backup_path_from_args(&["main".to_string(), "backup.sqlite".to_string()]).unwrap(),
-            PathBuf::from("backup.sqlite")
-        );
-        assert!(backup_path_from_args(&["temp".to_string(), "backup.sqlite".to_string()]).is_err());
-        assert!(backup_path_from_args(&[]).is_err());
+    struct PanicTransport;
 
-        assert_eq!(
-            save_path_from_args(&["copy.sqlite".to_string()]).unwrap(),
-            PathBuf::from("copy.sqlite")
-        );
-        assert!(save_path_from_args(&["--append".to_string(), "copy.sqlite".to_string()]).is_err());
+    impl Transport for PanicTransport {
+        fn call(&self, _rpc: &str, method: &str, _params: Value) -> crate::client::Result<Value> {
+            Err(ClientError::with_kind(
+                ErrorKind::Transport,
+                format!("unexpected RPC {method} in shell test"),
+            ))
+        }
     }
 
     #[test]
-    fn dot_parser_and_pipe_rejection_cover_redirection_shapes() {
-        assert_eq!(
-            parse_dot_parts(".once \"one shot.csv\"").unwrap(),
-            vec![".once", "one shot.csv"]
-        );
-        assert_eq!(
-            parse_dot_parts(".mode 'json'").unwrap(),
-            vec![".mode", "json"]
-        );
-        assert!(parse_dot_parts(".output \"unterminated").is_err());
-        assert!(reject_shell_pipe_arg("|cat", ".output").is_err());
-        assert!(reject_shell_pipe_arg("file.sqlite", ".output").is_ok());
+    fn read_only_shell_blocks_dot_read_and_dot_import_without_rpc() {
+        let client = ClientBuilder::new()
+            .rpc("mock://rpc")
+            .secret_key(SecretKey::from_bytes([1u8; 32]))
+            .build_with_transport(PanicTransport)
+            .unwrap();
+        let db = client
+            .database("oct://devnet/octABC?read_mode=sealed")
+            .unwrap();
+        let err = run_dot_command(
+            db.clone(),
+            OutputMode::Table,
+            true,
+            AccessPolicy::ReadOnly,
+            None,
+            ".read dump.sql",
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(super::super::error_code(&err), "read_only");
+
+        let err = run_dot_command(
+            db,
+            OutputMode::Table,
+            true,
+            AccessPolicy::ReadOnly,
+            None,
+            ".import --csv rows.csv artist",
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(super::super::error_code(&err), "read_only");
     }
 
     #[test]
-    fn import_args_require_csv_and_reject_shell_pipes() {
-        assert_eq!(
-            import_args(&[
-                "--csv".to_string(),
-                "--skip".to_string(),
-                "2".to_string(),
-                "rows.csv".to_string(),
-                "artist".to_string(),
-            ])
-            .unwrap(),
-            (PathBuf::from("rows.csv"), "artist".to_string(), 2)
-        );
-        assert!(import_args(&["rows.csv".to_string(), "artist".to_string()]).is_err());
-        assert!(
-            import_args(&[
-                "--csv".to_string(),
-                "|cat".to_string(),
-                "artist".to_string(),
-            ])
-            .is_err()
-        );
+    fn repl_recovers_from_bad_dot_args_handles_multiline_and_resets_budget_on_open() {
+        let client = ClientBuilder::new()
+            .rpc("mock://rpc")
+            .secret_key(SecretKey::from_bytes([1u8; 32]))
+            .build_with_transport(PanicTransport)
+            .unwrap();
+        let db = client
+            .database("oct://devnet/octABC?read_mode=sealed")
+            .unwrap();
+        let mut state = ShellState {
+            db,
+            mode: OutputMode::Table,
+            headers: true,
+            access: AccessPolicy::ReadWrite,
+            output: None,
+            write_ou: Some("15000000".to_string()),
+            explorer_base: None,
+        };
+        let mut buffer = String::new();
+
+        assert!(!process_shell_line(&mut state, &mut buffer, ".mode bogus"));
+        assert!(buffer.is_empty());
+
+        assert!(!process_shell_line(&mut state, &mut buffer, "select 'hello;"));
+        assert!(!buffer.is_empty());
+
+        buffer.clear();
+        assert!(!process_shell_line(
+            &mut state,
+            &mut buffer,
+            ".open oct://mainnet/octDEF?read_mode=public"
+        ));
+        assert_eq!(state.db.target().network, "mainnet");
+        assert_eq!(state.db.target().circle, "octDEF");
+        assert_eq!(state.write_ou, None);
+        assert!(process_shell_line(&mut state, &mut buffer, ".quit"));
     }
 }

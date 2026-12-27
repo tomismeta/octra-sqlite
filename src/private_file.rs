@@ -1,9 +1,100 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
+
+pub(crate) fn open_regular_bounded(
+    path: &Path,
+    max_bytes: u64,
+    nofollow: bool,
+) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        let mut flags = libc::O_NONBLOCK | libc::O_CLOEXEC;
+        if nofollow {
+            flags |= libc::O_NOFOLLOW;
+        }
+        options.custom_flags(flags);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    if metadata.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} is {} bytes; maximum allowed is {max_bytes} bytes",
+                path.display(),
+                metadata.len()
+            ),
+        ));
+    }
+    Ok(file)
+}
+
+pub(crate) fn read_bounded_bytes(
+    path: &Path,
+    max_bytes: u64,
+    nofollow: bool,
+) -> io::Result<Vec<u8>> {
+    let file = open_regular_bounded(path, max_bytes, nofollow)?;
+    let mut buf = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} exceeded maximum allowed size of {max_bytes} bytes while reading",
+                path.display()
+            ),
+        ));
+    }
+    Ok(buf)
+}
+
+pub(crate) fn read_bounded_string(
+    path: &Path,
+    max_bytes: u64,
+    nofollow: bool,
+) -> io::Result<String> {
+    let bytes = read_bounded_bytes(path, max_bytes, nofollow)?;
+    String::from_utf8(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not valid UTF-8", path.display()),
+        )
+    })
+}
+
+pub(crate) fn read_bounded_secret_string(
+    path: &Path,
+    max_bytes: u64,
+) -> io::Result<Zeroizing<String>> {
+    let mut bytes = Zeroizing::new(read_bounded_bytes(path, max_bytes, true)?);
+    let owned = std::mem::take(&mut *bytes);
+    match String::from_utf8(owned) {
+        Ok(text) => Ok(Zeroizing::new(text)),
+        Err(error) => {
+            let mut raw = error.into_bytes();
+            zeroize::Zeroize::zeroize(&mut raw);
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} is not valid UTF-8", path.display()),
+            ))
+        }
+    }
+}
 
 pub(crate) fn create_new(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
@@ -224,6 +315,33 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bounded_read_rejects_oversized_and_symlink_files() {
+        let root = std::env::temp_dir().join(format!(
+            "octra-sqlite-private-bounded-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("data.txt");
+        fs::write(&file, "1234567890").unwrap();
+        assert_eq!(read_bounded_string(&file, 10, true).unwrap(), "1234567890");
+        assert!(read_bounded_string(&file, 9, true).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = root.join("link.txt");
+            symlink(&file, &link).unwrap();
+            assert!(read_bounded_string(&link, 10, true).is_err());
+            assert_eq!(read_bounded_string(&link, 10, false).unwrap(), "1234567890");
+        }
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -1,9 +1,10 @@
 [package]
 name = "octra-sqlite"
-version = "0.6.4"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT"
+publish = ["crates-io"]
 description = "Real SQLite inside an Octra Circle, with a Rust CLI and client library"
 repository = "https://github.com/tomismeta/octra-sqlite"
 homepage = "https://github.com/tomismeta/octra-sqlite"
@@ -13,12 +14,14 @@ categories = ["command-line-utilities", "database"]
 include = [
     "/Cargo.lock",
     "/Cargo.toml",
+    "/build.rs",
     "/CHANGELOG.md",
     "/CONTRIBUTING.md",
     "/LICENSE",
     "/README.md",
     "/RELEASE.md",
     "/SECURITY.md",
+    "/circle/crypto/**",
     "/circle/source/octra_sqlite_circle.c",
     "/circle/wasm/octra_sqlite_circle.wasm",
     "/config/defaults.json",
@@ -53,8 +56,8 @@ features = ["http"]
 
 [features]
 default = ["cli", "http"]
-cli = ["dep:anyhow", "dep:clap", "dep:rpassword", "dep:rustyline", "http"]
-http = ["dep:ureq"]
+cli = ["dep:miniz_oxide", "http"]
+http = ["dep:rustls", "dep:ureq"]
 wasm-behavior = ["dep:anyhow", "dep:wasmtime"]
 
 [[bin]]
@@ -69,22 +72,36 @@ required-features = ["http"]
 
 [dependencies]
 anyhow = { version = "1", optional = true }
-base64 = "0.22"
-clap = { version = "4", default-features = false, features = [
-    "derive",
-    "error-context",
-    "help",
-    "std",
-    "usage",
-], optional = true }
-dirs = "6"
-ed25519-dalek = "2"
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
+base64 = { version = "0.23", default-features = false, features = ["std"] }
 hex = "0.4"
-rpassword = { version = "7", optional = true }
-rustyline = { version = "18.0.1", default-features = false, features = ["with-file-history"], optional = true }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"], optional = true }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12", "prefer-post-quantum"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
-ureq = { version = "3.3", default-features = false, features = ["json", "rustls"], optional = true }
-wasmtime = { version = "36.0.19", optional = true }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"], optional = true }
+wasmtime = { version = "36.0.25", default-features = false, features = ["cranelift", "runtime"], optional = true }
 zeroize = "1"
+
+[build-dependencies]
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+
+[dev-dependencies]
+ed25519-dalek = "3"
+sha2 = "0.11"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

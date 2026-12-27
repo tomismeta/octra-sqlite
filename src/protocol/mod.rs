@@ -5,9 +5,16 @@
 //! intent, `oct://` targets, or canonical Octra transactions exactly.
 
 #[cfg(feature = "cli")]
+pub(crate) mod backup_policy;
 pub(crate) mod base58;
+pub mod budget;
 pub mod error;
 pub mod osr1;
 pub mod osw1;
+pub(crate) mod signing_policy;
+pub mod sql;
+pub(crate) mod submission_policy;
 pub mod target;
 pub mod tx;
+#[cfg(feature = "cli")]
+pub(crate) mod upgrade_guard;

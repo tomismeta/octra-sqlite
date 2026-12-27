@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 //! Real SQLite inside an Octra Circle.
@@ -12,17 +13,25 @@
 //! Public-read databases need no local wallet or config:
 //!
 //! ```no_run
+//! # #[cfg(feature = "http")]
+//! # fn main() -> octra_sqlite::Result<()> {
 //! use octra_sqlite::{Client, Result};
 //!
-//! fn main() -> Result<()> {
-//!     let client = Client::default();
-//!     let db = client.database(
-//!         "oct://devnet/octQfYK2fE9RvR9kfj8FJfMBQw1e4EzfHB8Q5Z9J2DCnRBQ",
-//!     )?;
-//!     let rows = db.query("select id, name from artist order by id;")?;
-//!     println!("{} rows", rows.row_count);
-//!     Ok(())
+//! let client = Client::default();
+//! let db = client.database(
+//!     "oct://devnet/octQfYK2fE9RvR9kfj8FJfMBQw1e4EzfHB8Q5Z9J2DCnRBQ",
+//! )?;
+//! let rows = db.query("select id, name from artist order by id;")?;
+//! println!("{} rows", rows.len());
+//! for row in rows.rows() {
+//!     let id: i64 = row.get(0)?;
+//!     let name: &str = row.get_by_name("name")?;
+//!     println!("{id}: {name}");
 //! }
+//! Ok(())
+//! # }
+//! # #[cfg(not(feature = "http"))]
+//! # fn main() {}
 //! ```
 //!
 //! # Configured databases and writes
@@ -32,18 +41,21 @@
 //! default:
 //!
 //! ```no_run
-//! use octra_sqlite::{Client, Result};
+//! # #[cfg(feature = "http")]
+//! # fn main() -> octra_sqlite::Result<()> {
+//! use octra_sqlite::{Client, Ou, Result};
 //!
-//! fn main() -> Result<()> {
-//!     let client = Client::from_default_config()?;
-//!     let db = client.database("art")?;
-//!     let result = db.execute("insert into artist(name) values ('Hokusai');")?;
-//!     println!("confirmed: {}", result.submitted.tx_hash.is_some());
-//!     Ok(())
-//! }
+//! let client = Client::from_default_config()?;
+//! let db = client.database("art")?;
+//! let result = db.execute("insert into artist(name) values ('Hokusai');", Ou::DEFAULT_DEVNET)?;
+//! println!("confirmed: {}", result.submitted.tx_hash);
+//! Ok(())
+//! # }
+//! # #[cfg(not(feature = "http"))]
+//! # fn main() {}
 //! ```
 //!
-//! Use [`Database::execute_no_wait`] when submission and confirmation must be
+//! Use [`Database::submit`] when submission and confirmation must be
 //! separate, then complete the lifecycle with [`Database::wait`].
 //!
 //! # Read and write model
@@ -98,14 +110,15 @@
 //! minor versions.
 
 pub mod client;
+pub(crate) mod crypto;
 mod private_file;
 pub mod protocol;
 
 pub use client::{
-    AuthInfo, Client, ClientOptions, Database, Error, ErrorKind, ExecuteResult, ProgramInfo,
-    QueryResult, Result, StorageInfo, SubmittedTransaction,
+    AuthInfo, Client, ClientBuilder, Database, Error, ErrorKind, ExecuteResult, FromSql,
+    ProgramInfo, QueryResult, Result, Row, SecretKey, SqlValue, StorageInfo, SubmittedTransaction,
 };
-pub use protocol::target::ReadMode;
+pub use protocol::{budget::Ou, sql, target::ReadMode};
 pub use serde_json::Value;
 
 #[cfg(feature = "cli")]

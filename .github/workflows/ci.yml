@@ -13,39 +13,81 @@ jobs:
   test:
     runs-on: ubuntu-latest
     env:
-      EXPECTED_WASM_SHA256: 69b9a16e7d92084b7383cb8564d757784f249a24ca54ce49bb01a158a3a3fa2d
-      EXPECTED_WASM_BYTES: "633864"
+      EXPECTED_WASM_SHA256: fa119457948f830149ae9085903d0c2c8f181074c30cead1a8e634fbf4e87c7a
+      EXPECTED_WASM_BYTES: "542326"
+      RUSTDOCFLAGS: "-D warnings"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Install Rust
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          rustup toolchain install 1.96.0 --profile minimal --component clippy
+          rustup default 1.96.0
       - name: Install WASM audit tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y sqlite3 wabt
-      - name: Rust tests
-        run: cargo test --locked
-      - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Protocol/client core without HTTP
-        run: cargo build --locked --no-default-features --lib
-      - name: HTTP client without CLI
-        run: cargo check --locked --no-default-features --features http
-      - name: WASM behavior harness feature
-        run: cargo check --locked --no-default-features --features wasm-behavior --all-targets
+          sudo apt-get install -y sqlite3 wabt python3
+      - name: Test all feature profiles
+        run: |
+          cargo test --locked --no-default-features
+          cargo test --locked --no-default-features --features http
+          cargo test --locked
+          OCTRA_SQLITE_WASM=circle/wasm/octra_sqlite_circle.wasm cargo test --locked --features wasm-behavior --test wasm_host_harness
+      - name: Clippy across all feature profiles
+        run: |
+          cargo clippy --locked --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked --no-default-features --features http --all-targets -- -D warnings
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --all-features --all-targets -- -D warnings
+      - name: Docs build (docs.rs feature profile)
+        run: cargo doc --locked --no-default-features --features http --no-deps
       - name: Install cargo-audit
         run: cargo install cargo-audit --version 0.22.2 --locked
       - name: Supply-chain audit
-        run: cargo audit
+        run: cargo audit --deny warnings
       - name: Script syntax
-        run: find scripts -name '*.sh' -exec bash -n {} \;
-      - name: Check bundled WASM artifact
+        run: |
+          find scripts -name '*.sh' -exec bash -n {} \;
+          python3 -m py_compile scripts/check-native-fuel.py
+      - name: Check bundled WASM artifact and code shape
         run: |
           test -f circle/wasm/octra_sqlite_circle.wasm
           test "$(wc -c < circle/wasm/octra_sqlite_circle.wasm | tr -d ' ')" = "$EXPECTED_WASM_BYTES"
           test "$(sha256sum circle/wasm/octra_sqlite_circle.wasm | awk '{print $1}')" = "$EXPECTED_WASM_SHA256"
           bash scripts/audit-wasm.sh circle/wasm/octra_sqlite_circle.wasm
-      - name: WASM behavior harness
-        run: OCTRA_SQLITE_WASM=circle/wasm/octra_sqlite_circle.wasm cargo test --locked --features wasm-behavior --test wasm_host_harness
+      - name: Verify unpacked .crate package
+        run: |
+          cargo package --locked
+          pkg_dir="$(mktemp -d)"
+          tar -xzf target/package/octra-sqlite-*.crate -C "$pkg_dir"
+          (
+            cd "$pkg_dir"/octra-sqlite-*
+            cargo test --locked --no-default-features --features http
+            cargo test --locked
+          )
+
+  kani:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          rustup default 1.96.0
+      - name: Cache Kani toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.kani
+            ~/.rustup/toolchains/nightly-*
+            ~/.cargo/bin/cargo-kani
+          key: kani-0.68.0-${{ runner.os }}
+      - name: Install Kani if not cached
+        run: |
+          if ! command -v cargo-kani >/dev/null 2>&1; then
+            cargo install --locked kani-verifier --version 0.68.0
+            cargo kani setup
+          fi
+      - name: Run Kani proofs on production policy kernels
+        run: |
+          cd formal/kani
+          cargo kani --output-format terse

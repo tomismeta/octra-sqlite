@@ -1,5 +1,183 @@
 # Changelog
 
+## 0.7.0
+
+Breaking client, CLI, protocol, and SQLite engine release aligning `octra-sqlite`
+with current Octra mainnet (`octra-mainnet`) and SQLite 3.55.0.
+
+### SQLite 3.55.0 & Circle WASM Engine
+
+- Upgraded the vendored Circle SQLite amalgamation from `3.54.1` to `3.55.0`
+  (verified SHA3-256) and pruned superseded `3.53.*` / `3.54.1` vendor trees.
+- Enforced SQLite `3.55.0`'s `SQLITE_LIMIT_CTES` (`128`) inside the Circle
+  engine to stop exponential nested-CTE cursor blowups deterministically.
+- Replaced TweetNaCl's 16-limb `crypto_sign_open` (`8.77M` fuel) with verbatim
+  vendored **libsodium `1.0.23-RELEASE`** Ref10 detached Ed25519 verification
+  (`fe_25_5`, strict RFC 8032 canonicality and small-order rejection,
+  `circle/crypto/libsodium-1.0.23/PROVENANCE.json`), switched Circle VFS and
+  allocator paths to WASM `bulk-memory` (`memory.copy` / `memory.fill`), direct
+  aligned page reads, single-call `host_kv_get`, in-place bump `realloc`,
+  direct `sqlite3_mem_methods`, compile-time SQLite Circle defaults (zero
+  per-call `PRAGMA` SQL parsing), safe verbatim-amalgamation `SQLITE_OMIT_*`
+  flags (including `-DSQLITE_OMIT_TCL_VARIABLE`), and `wasm-opt -Oz --converge`:
+  cuts verification fuel **8.5x** (`8.77M` -> `1.04M`), query fuel **~2x**
+  (`1.43M` -> `863K`), and full consensus write effort from `25.77M` to
+  `14.10M` (`+5.90M` headroom under the `20M` standard cap).
+- Qualified streamed `backup_chunk` transfers up to `32` pages (`128 KiB` raw /
+  `175 KiB` response, `15.62M` full-consensus view effort under Octra's `20M`
+  view ceiling — **4x fewer RPCs**), advertised via
+  `storage_info.max_backup_chunk_pages`, with automatic halving fallback down to
+  `8` pages on range, response-size, or view-fuel errors.
+- Fixed `gc_replaced_pages` in `OSQLVFS4` so shrinking a legacy `OSQLVFS1`
+  direct-page database deletes shrunk `gen=0` page keys instead of leaving stale
+  pages reachable on a future sparse regrow.
+- Aligned embedded-NUL byte rejection and exact SQL byte-length framing across
+  `circle/source/octra_sqlite_circle.c` and Rust `protocol::osw1::frame`.
+- Extended `scripts/audit-wasm.sh` to enforce upstream `circle_wasm_native`
+  module `code_shape` caps (`functions`, `globals`, `segments`, `types`,
+  `imports`, `exports`, `arity`, `locals`, `tables`, `memories`).
+- Rebuilt the bundled Circle WASM (`542,326` bytes, `scalar_load_work`
+  `11,569,664`, SHA-256
+  `fa119457948f830149ae9085903d0c2c8f181074c30cead1a8e634fbf4e87c7a`), added
+  `0.6.4` to `historical_wasm_catalog`, and published
+  `release/octra-sqlite-0.7.0.json`.
+
+### Octra Mainnet Compatibility & Protocol Hardening
+
+- Implemented upstream OCE1 opening transaction signing
+  (`["octra:transaction:circle", chain_id, signing_domain, canonical_tx]`),
+  verified bit-for-bit against upstream `webcli` and `lite_node` golden vectors.
+- Added fail-closed `octra_runtimeVersion` pin verification (`NetworkPin`,
+  `RuntimeVersion`, `TxSigningMode`) before every transaction signature: mainnet
+  requires `opening` signing with exact `chain_id` and `domain` match; custom
+  networks require explicit pins.
+- Added validated private-field `protocol::tx::Tx::unsigned(...)` with canonical
+  decimal normalization, control-character escaping, and local `body_hash`
+  verification on every `octra_submit` (failing closed on `missing_tx_hash` or
+  `tx_hash_mismatch`).
+- Added `octra_recommendedFee` integration and rate/cap-aware compute budgeting
+  (`Ou(NonZeroU64)`, `FeeQuote`, `Database::recommended_fee`): rejects budgets
+  below `minimum` without silent escalation (`budget_below_minimum`) and blocks
+  devnet-sized `15M` OU budgets on mainnet (`budget_exceeds_work_cap`) before
+  signing.
+- Replaced unscoped `OCTRA_SQLITE_WRITE_OU` / `OCTRA_SQLITE_VERIFY_WRITE_OU`
+  with network-scoped `OCTRA_SQLITE_<NETWORK>_WRITE_OU` /
+  `OCTRA_SQLITE_<NETWORK>_VERIFY_WRITE_OU` (`20000000` devnet default under
+  `scalar_work` and `20M` cap, `25000` mainnet default = `25M` work); legacy
+  unscoped env vars fail closed with migration guidance.
+- Derived `deploy_circle` and `circle_program_update` minimum OU from
+  `max(network_minimum, 16 * len(code_b64))` (`11,569,664` OU for the bundled
+  `0.7.0` WASM), blocking silent multi-OCT mainnet deploys without explicit
+  authorization and never silently escalating explicit `--ou` / `--create-ou`.
+- Added mainnet two-step sealed provisioning (`deploy_circle` with
+  `privacy_class: "sealed"` and `code_b64: null`, followed by owner
+  `circle_program_update`) to match upstream `tx_envelope.ml` public-image rules
+  without silently downgrading sealed databases to public.
+- Narrowly retried read-only views (never `octra_submit`) on transient JSON-RPC
+  `-32005` (`Program view busy` / `circle view busy`), excluding view timeouts.
+- Rejected unsupported Circle privacy classes (`scoped`, `circle`) with
+  `unsupported_privacy_class`, and detected `circle_owner` vs OSW1 owner-key
+  divergence (`owner_authority_mismatch`) in `status`, `verify`, and `upgrade`.
+- Made `octra_circleProgram` / `octra_circleProgramAuth` the first-choice
+  rollback WASM recovery path in `upgrade`, tolerated WASM fuel exhaustion on
+  pre-upgrade `sqlite_version()` (while keeping ownership, storage/auth,
+  `already_current`, and post-upgrade `3.55.0` verification fail-closed) so
+  fuel-trapped legacy Circles can still upgrade in place, fixed
+  post-`--write-smoke` rollback guard preservation (including reconciliation
+  for historical `v0.6.4` bundles), and rejected contradictory `--skip-backup
+  --require-integrity` flags.
+
+### Breaking Rust API, Transport & Security Hardening
+
+- Enforced `#![forbid(unsafe_code)]` across the crate and installed a redacted
+  panic hook in `src/main.rs` alongside a whole-binary credential sentinel test.
+- Replaced `ClientOptions` with non-`Clone`/non-`Debug` `ClientBuilder` and
+  non-`Clone`/zeroizing `SecretKey` (supporting official `keyPair.secretKey`
+  wallets in core); `Client::default()` now performs zero filesystem or env reads.
+- Eliminated ad-hoc `HttpTransport` construction across `client::raw` and CLI;
+  upgraded to `ureq 3.6` + `rustls 0.23.49` (`aws-lc-rs`, hybrid post-quantum
+  `X25519MLKEM768`) and lean `wasmtime` (`cargo audit --deny warnings` clean,
+  zero `ring`), moving `ed25519-dalek 3.0` (`curve25519-dalek 5.1.1`) and
+  `sha2 0.11` to dev-dependency differential tests. Added
+  SSRF/DNS-rebinding `DestinationPolicy`, disabled redirects and ambient proxies,
+  and separated unpooled write submission from pooled reads.
+- Added native `SqlValue`, opaque `QueryResult`, borrowed `Row<'a>`, strict
+  `FromSql<'a>` (with duplicate-column ambiguity checks), and `sql::text_literal`
+  / `sql::blob_literal`; decoded OSR1 directly to native values and failed closed
+  on non-OSR1 `query_typed` payloads instead of returning empty tables.
+- Collapsed `Database` writes onto explicit-budget `execute(sql, ou)`,
+  `submit(sql, ou)`, `wait(&submitted)`, and single-use consuming `PreparedWrite`
+  / `SignedWrite` capabilities (removed `src/client/safety.rs`).
+- Removed `--private-key-b64` / `--public-key-b64` argv flags, `--build` /
+  `--wasm` from `new`, `--allow-unconfigured` from `deploy`, and legacy env vars
+  `OCTRA_SQLITE_TARGET`, `OCTRA_CIRCLE_ID`, and
+  `OCTRA_SQLITE_EMIT_SQL_ONCHAIN_EVENT`.
+
+### Radical CLI, Runtime & Binary Minimalism
+
+- Cut the public CLI from 15 commands + 8 nested subcommands + 3 interactive
+  wizards + a 267-LOC handwritten `commands` catalog to **6 verbs + implicit SQL**
+  (`[sql] [DATABASE] [SQL]`, `new` with `--resume`, `restore` with `--dry-run`,
+  `status` with `--ready`/`--verify`/`--integrity`/`--write-smoke`/`--local`/`--limits`,
+  `receipt`, `upgrade` with `--rollback`, and `config`), and cut the interactive
+  shell from 24 to **14 dot-commands**. Removed `v0.6.4` verbs fail closed with
+  exit code `2` (`invalid_arguments`) and exact migration guidance; `--` escapes
+  saved database names colliding with verbs.
+- Bumped the CLI JSON envelope schema identifier from `octra-sqlite.cli.v1` to
+  `octra-sqlite.cli.v2` (without touching `OSR1`, `OSW1`, `OSQLVFS4`, or
+  `octra-sqlite.upgrade.bundle.v1`) and auto-generated `--help --json` directly
+  from the single command table.
+- Eliminated duplicate CLI machinery: one single-pass SQL scanner & compiled
+  `ScriptPlan` (4 splits -> 1, 2 batch constructions -> 1) with validated owner
+  authority (`verify_pinned_db_id`), one canonical receipt verdict, direct
+  borrowed `QueryResult` table/list/CSV rendering (zero JSON round-trips for
+  human output), one unified `DatabaseObservation` model, and one
+  `install_circle_program` primitive preserving all durable upgrade checkpoints.
+- Cut redundant RPC traffic: per-session cached `ReadMode::Auto` discovery
+  (508 -> 255 max Auto backup RPCs, 11 -> 5 Auto status, 16 -> 6 Auto verify),
+  combined balance+nonce preflight on sealed `new`, single `auth_info` read per
+  status/verify, single `schema_typed` deriving tables locally, atomic
+  `CREATE+INSERT` `--write-smoke` (1 fewer paid tx), adjacent verified
+  `program_info` reuse, and lazy HTTP transport initialization.
+- Removed `clap`, `rustyline`, `rpassword`, `anyhow`, `dirs`, `ed25519-dalek`,
+  and `sha2` from default runtime dependencies (reusing `aws-lc-rs` for SHA-256
+  and Ed25519 while keeping hybrid PQ-TLS `X25519MLKEM768`), deflate-compressed
+  the embedded Circle WASM in `build.rs` (`542,326` bytes deflate-compressed), derived
+  the manifest path from `CARGO_PKG_VERSION`, enforced `#[serde(deny_unknown_fields)]`
+  on config, and tuned `[profile.release]` (`opt-level="z"`, `lto="fat"`,
+  `codegen-units=1`, `strip=true`, `panic="abort"`), shrinking the macOS arm64
+  release binary by **~69%** (`7.59 MiB` -> `~2.31 MiB`, `40` total runtime crates).
+- Added wire-only deterministic fault simulation (`tests/stateful_sim.rs`),
+  atomic config durability tests, a turnkey local verification harness
+  (`scripts/local-gates.sh`) with a hard binary-size ceiling, and a tightened
+  10-bullet `AGENTS.md` contributor contract.
+
+### CLI, Shell, Portability & Formal Verification
+
+- Centralized all host `sqlite3` invocations in one hardened adapter
+  (`-init /dev/null -batch -bail -safe -readonly`, stripped wallet env vars,
+  private `0700` temp snapshot dirs, flag-like `.dump` selector rejection) and
+  added preflight rejection for Circle-disallowed `3.55.0` SQL statements.
+- Unified interactive `sqlite>` shell and `restore` onto one shared SQL
+  completeness scanner (multi-line quotes, comments, triggers), made dot-command
+  errors recoverable, and reset per-database write budgets on `.open`.
+- Tuned multi-statement SQL script and `restore` batching to `1,500`-byte /
+  `10`-statement targets with solo-batch isolation for `CREATE [UNIQUE] INDEX`
+  and `REINDEX` (single statements up to `8,191` bytes still execute alone),
+  keeping multi-table indexed `.dump -> restore` batches inside Octra's active
+  `scalar_work` `20M` consensus ceiling.
+- Enforced `--read-only` across interactive `.read` / `.import`, unified CLI
+  exit codes (`0`/`1`/`2`) and JSON envelopes (with closed-set `error.next`
+  recovery actions), and emitted structured `restore_partially_applied` details
+  on multi-batch restore failures.
+- Added private zero-dependency `formal/kani/` proofs over 5 pure production
+  policy kernels (`8/8` harnesses, 100% `kani::cover!` satisfied) and upgraded
+  `scripts/check-native-fuel.py` for the full `lite_node` `active_update` /
+  `backup_chunk` / CTE / 8,069-page scaling matrix.
+- Local gates, `8/8` Kani proofs, `26/26` WASM behavior suite, offline native
+  fuel matrix, live devnet qualification (including `v0.6.4 -> v0.7.0` upgrade
+  and rollback), and read-only mainnet preflight all passed.
+
 ## 0.6.4
 
 - Updated existing TLS dependencies to `rustls` 0.23.46,

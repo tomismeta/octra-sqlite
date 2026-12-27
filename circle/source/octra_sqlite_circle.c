@@ -5,7 +5,7 @@ typedef unsigned long long u64;
 typedef unsigned char u8;
 
 #include "sqlite3.h"
-#include "tweetnacl.h"
+#include "ed25519_verify.h"
 
 __attribute__((import_module("octra"), import_name("host_response_reset")))
 extern int host_response_reset(void);
@@ -47,7 +47,10 @@ extern int host_emit_event(const u8 *topic_ptr, int topic_len, const u8 *data_pt
 #define STABLE_STORAGE_LIMIT_BYTES 33554432
 #define STABLE_STORAGE_LIMIT_BYTES_JSON STRINGIFY_VALUE(STABLE_STORAGE_LIMIT_BYTES)
 #define MAX_RESULT_ROWS 512
-#define MAX_BACKUP_CHUNK_PAGES 8
+#define MAX_BACKUP_CHUNK_PAGES 32
+#define MAX_BACKUP_CHUNK_PAGES_JSON STRINGIFY_VALUE(MAX_BACKUP_CHUNK_PAGES)
+#define MAX_SQLITE_CTES 128
+#define MAX_SQLITE_CTES_JSON STRINGIFY_VALUE(MAX_SQLITE_CTES)
 #define SQL_PROGRESS_INTERVAL 1000
 #define MAX_QUERY_VDBE_STEPS 5000000
 #define MAX_EXEC_VDBE_STEPS 25000000
@@ -94,33 +97,15 @@ static u8 heap[HEAP_BYTES];
 static u32 heap_pos = 0;
 
 void *memcpy(void *dst, const void *src, usize n) {
-  u8 *d = (u8 *)dst;
-  const u8 *s = (const u8 *)src;
-  for (usize i = 0; i < n; ++i) d[i] = s[i];
-  return dst;
+  return __builtin_memcpy(dst, src, n);
 }
 
 void *memmove(void *dst, const void *src, usize n) {
-  u8 *d = (u8 *)dst;
-  const u8 *s = (const u8 *)src;
-  if (d < s) {
-    for (usize i = 0; i < n; ++i) d[i] = s[i];
-  } else if (d > s) {
-    for (usize i = n; i > 0; --i) d[i - 1] = s[i - 1];
-  }
-  return dst;
+  return __builtin_memmove(dst, src, n);
 }
 
 void *memset(void *dst, int value, usize n) {
-  u8 *d = (u8 *)dst;
-  for (usize i = 0; i < n; ++i) d[i] = (u8)value;
-  return dst;
-}
-
-void randombytes(u8 *dst, u64 n) {
-  (void)dst;
-  (void)n;
-  __builtin_trap();
+  return __builtin_memset(dst, value, n);
 }
 
 int memcmp(const void *lhs, const void *rhs, usize n) {
@@ -232,9 +217,24 @@ void *calloc(usize count, usize size) {
 
 void *realloc(void *ptr, usize n) {
   if (!ptr) return malloc(n);
+  if (n == 0) n = 1;
   u32 old = *((u32 *)((u8 *)ptr - 8u));
+  if (n <= old) {
+    *((u32 *)((u8 *)ptr - 8u)) = (u32)n;
+    return ptr;
+  }
+  usize ptr_off = (usize)((u8 *)ptr - heap);
+  if (ptr_off + (usize)old == (usize)heap_pos) {
+    usize delta = n - (usize)old;
+    if (delta <= (usize)sizeof(heap) - (usize)heap_pos) {
+      *((u32 *)((u8 *)ptr - 8u)) = (u32)n;
+      heap_pos = (u32)(ptr_off + n);
+      return ptr;
+    }
+    return (void *)0;
+  }
   void *next = malloc(n);
-  if (next) memcpy(next, ptr, old < n ? old : n);
+  if (next) memcpy(next, ptr, old);
   return next;
 }
 
@@ -561,18 +561,21 @@ static int respond_raw(const u8 *bytes, u32 len, int status_code) {
 }
 
 static int respond_string_bytes(const u8 *s, u32 payload_len, int status_code) {
-  static u8 frame[65536];
   static const char too_large[] = "{\"ok\":false,\"error\":\"response_too_large\",\"detail\":\"response frame capacity exceeded\"}";
-  if (payload_len > sizeof(frame) - 10u) {
+  u8 hdr[10];
+  if (payload_len > MAX_JSON_BYTES) {
     s = (const u8 *)too_large;
     payload_len = (u32)sizeof(too_large) - 1u;
     status_code = 1;
   }
-  frame[0] = 'O'; frame[1] = 'C'; frame[2] = 'W'; frame[3] = 'S'; frame[4] = '1';
-  frame[5] = 4;
-  put_be32(frame + 6, payload_len);
-  memcpy(frame + 10, s, payload_len);
-  return respond_raw(frame, 10 + payload_len, status_code);
+  hdr[0] = 'O'; hdr[1] = 'C'; hdr[2] = 'W'; hdr[3] = 'S'; hdr[4] = '1';
+  hdr[5] = 4;
+  put_be32(hdr + 6, payload_len);
+  host_response_reset();
+  if (host_response_write(hdr, sizeof(hdr)) < 0) return OCTRA_ERR_RESPONSE_WRITE;
+  if (payload_len > 0 && host_response_write(s, (int)payload_len) < 0) return OCTRA_ERR_RESPONSE_WRITE;
+  if (host_response_finish(status_code) < 0) return OCTRA_ERR_RESPONSE_FINISH;
+  return status_code == 0 ? 0 : status_code;
 }
 
 static int respond_cstr(const char *s, int status_code) {
@@ -639,6 +642,8 @@ static int respond_manifest(void) {
       "\"limits\":{"
       "\"max_db_pages\":" MAX_DB_PAGES_JSON ","
       "\"max_db_file_bytes\":" MAX_DB_FILE_BYTES_JSON ","
+      "\"max_backup_chunk_pages\":" MAX_BACKUP_CHUNK_PAGES_JSON ","
+      "\"max_ctes\":" MAX_SQLITE_CTES_JSON ","
       "\"query_vdbe_steps\":" MAX_QUERY_VDBE_STEPS_JSON ","
       "\"exec_vdbe_steps\":" MAX_EXEC_VDBE_STEPS_JSON "}}";
   return respond_raw((const u8 *)json, sizeof(json) - 1, 0);
@@ -881,21 +886,22 @@ static DirtyPage *find_dirty_page(u32 page_no) {
 static int read_page_version_from_kv(u32 page_no, u64 generation, u8 *page) {
   char key[64];
   int key_len = generation ? make_gen_page_key(generation, page_no, key) : make_page_key(page_no, key);
-  memset(page, 0, PAGE_SIZE);
-  int len = host_kv_get_len((const u8 *)key, key_len);
-  if (len == -1) return generation ? SQLITE_CORRUPT : SQLITE_OK;
-  if (len < 0) return SQLITE_IOERR_READ;
-  if (len != PAGE_SIZE) return SQLITE_CORRUPT;
   int got = host_kv_get((const u8 *)key, key_len, page, PAGE_SIZE);
-  if (got != PAGE_SIZE) return SQLITE_IOERR_READ;
-  return SQLITE_OK;
+  if (got == PAGE_SIZE) return SQLITE_OK;
+  if (got == -1) {
+    if (generation) return SQLITE_CORRUPT;
+    memset(page, 0, PAGE_SIZE);
+    return SQLITE_OK;
+  }
+  if (got < 0) return SQLITE_IOERR_READ;
+  return SQLITE_CORRUPT;
 }
 
 static int load_manifest(void) {
   if (manifest_loaded) return SQLITE_OK;
   manifest_page_count = page_count_for_size(committed_file_size);
   if (manifest_page_count > MAX_VFS_PAGES) return SQLITE_FULL;
-  for (int i = 0; i < MAX_VFS_PAGES; ++i) page_generations[i] = 0;
+  memset(page_generations, 0, sizeof(page_generations));
   if (!meta_exists || current_generation == 0) {
     manifest_loaded = 1;
     return SQLITE_OK;
@@ -976,7 +982,9 @@ static void gc_replaced_pages(sqlite3_int64 old_count, sqlite3_int64 new_count, 
   for (sqlite3_int64 i = 0; i < old_count; ++i) {
     u64 old_generation = page_generations[i];
     u64 new_generation = i < new_count ? new_generations[i] : 0;
-    if (old_generation != new_generation) delete_page_version((u32)i + 1u, old_generation);
+    if (i >= new_count || old_generation != new_generation) {
+      delete_page_version((u32)i + 1u, old_generation);
+    }
   }
   if (meta_version == META_MANIFEST_GENERATION_V3 || meta_version == META_MANIFEST_WITH_AUTH_V4) {
     delete_manifest(current_generation);
@@ -1076,8 +1084,11 @@ static int flush_dirty_pages(void) {
 }
 
 static int main_read(void *buf, int amount, sqlite3_int64 offset) {
-  int short_read = 0;
   u8 *dst = (u8 *)buf;
+  if (offset >= 0 && (offset & (PAGE_SIZE - 1)) == 0 && amount == PAGE_SIZE && offset + PAGE_SIZE <= main_file_size) {
+    return get_page_for_read((u32)(offset / PAGE_SIZE) + 1u, dst);
+  }
+  int short_read = 0;
   memset(dst, 0, (usize)amount);
   if (offset + amount > main_file_size) short_read = 1;
 
@@ -1372,7 +1383,53 @@ int sqlite3_os_end(void) {
   return SQLITE_OK;
 }
 
+static int sqlite_initialized = 0;
+
+static void *octra_mem_malloc(int n) {
+  return malloc((usize)(n > 0 ? n : 1));
+}
+
+static void octra_mem_free(void *p) {
+  (void)p;
+}
+
+static void *octra_mem_realloc(void *p, int n) {
+  return realloc(p, (usize)(n > 0 ? n : 1));
+}
+
+static int octra_mem_size(void *p) {
+  return p ? (int)(*((u32 *)((u8 *)p - 8u))) : 0;
+}
+
+static int octra_mem_roundup(int n) {
+  return (n + 7) & ~7;
+}
+
+static int octra_mem_init(void *p) {
+  (void)p;
+  return SQLITE_OK;
+}
+
+static void octra_mem_shutdown(void *p) {
+  (void)p;
+}
+
+static const sqlite3_mem_methods octra_mem_methods = {
+  octra_mem_malloc,
+  octra_mem_free,
+  octra_mem_realloc,
+  octra_mem_size,
+  octra_mem_roundup,
+  octra_mem_init,
+  octra_mem_shutdown,
+  0
+};
+
 static void reset_runtime(void) {
+  if (sqlite_initialized) {
+    sqlite3_shutdown();
+    sqlite_initialized = 0;
+  }
   heap_pos = 0;
   reset_output();
   dirty_count = 0;
@@ -1422,6 +1479,10 @@ static void apply_sqlite_limits(sqlite3 *db) {
   sqlite3_limit(db, SQLITE_LIMIT_TRIGGER_DEPTH, 8);
   sqlite3_limit(db, SQLITE_LIMIT_WORKER_THREADS, 0);
   sqlite3_limit(db, SQLITE_LIMIT_PARSER_DEPTH, 100);
+#ifndef SQLITE_LIMIT_CTES
+#error "SQLite 3.55.0+ SQLITE_LIMIT_CTES is required"
+#endif
+  sqlite3_limit(db, SQLITE_LIMIT_CTES, MAX_SQLITE_CTES);
 }
 
 typedef struct SqlWorkBudget SqlWorkBudget;
@@ -1442,6 +1503,16 @@ static void install_sql_work_budget(sqlite3 *db, SqlWorkBudget *budget, u32 max_
 }
 
 static int open_db(int readonly, sqlite3 **out_db) {
+  if (!sqlite_initialized) {
+    sqlite_initialized = 1;
+    sqlite3_config(SQLITE_CONFIG_MALLOC, &octra_mem_methods);
+    int init_rc = sqlite3_initialize();
+    if (init_rc != SQLITE_OK) {
+      sqlite_initialized = 0;
+      append_json_error("sqlite_init_failed", "failed to initialize SQLite runtime");
+      return init_rc;
+    }
+  }
   sqlite3 *db = 0;
   int rc = load_meta();
   if (rc != SQLITE_OK) {
@@ -1465,34 +1536,10 @@ static int open_db(int readonly, sqlite3 **out_db) {
 #ifdef SQLITE_DBCONFIG_DEFENSIVE
   sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 1, 0);
 #endif
-  char *err = 0;
-  if (readonly && meta_exists) {
-    rc = sqlite3_exec(
-        db,
-        "pragma temp_store=MEMORY;"
-        "pragma query_only=ON;",
-        0,
-        0,
-        &err);
-  } else {
-    rc = sqlite3_exec(
-        db,
-        "pragma page_size=4096;"
-        "pragma journal_mode=MEMORY;"
-        "pragma locking_mode=EXCLUSIVE;"
-        "pragma temp_store=MEMORY;"
-        "pragma secure_delete=ON;"
-        "pragma max_page_count=" MAX_DB_PAGES_JSON ";",
-        0,
-        0,
-        &err);
-  }
-  if (rc != SQLITE_OK) {
-    append_json_error("sqlite_pragma_failed", err ? err : sqlite3_errmsg(db));
-    sqlite3_free(err);
-    sqlite3_close(db);
-    return rc;
-  }
+  /* Page size (4096), temp_store (MEMORY), locking_mode (EXCLUSIVE),
+     secure_delete (ON), and max_page_count (8069) are configured at compile
+     time via SQLITE_DEFAULT_* / SQLITE_MAX_PAGE_COUNT, avoiding per-call
+     PRAGMA parsing; non-main journal files already live in RAM in octra_vfs. */
   *out_db = db;
   return SQLITE_OK;
 }
@@ -1826,6 +1873,8 @@ static int run_storage_info(void) {
   append_i64((i64)current_owner_sequence);
   append_cstr(",\"max_dirty_pages\":");
   append_i64(MAX_DIRTY_PAGES);
+  append_cstr(",\"max_backup_chunk_pages\":");
+  append_i64(MAX_BACKUP_CHUNK_PAGES);
   append_cstr(",\"max_db_pages\":");
   append_i64(MAX_DB_PAGES);
   append_cstr(",\"max_db_file_bytes\":");
@@ -1932,6 +1981,7 @@ static int parse_one_string_param(const u8 *params, u32 param_count, int total_l
   int rc = parse_string_params(params, param_count, total_len, ptr, p, 1);
   if (rc != 0) return rc;
   if (p[0].len >= MAX_SQL_BYTES) return OCTRA_ERR_FRAME_BOUNDS;
+  if (memchr(p[0].ptr, 0, p[0].len) != (void *)0) return OCTRA_ERR_BAD_PARAM_TYPE;
   memcpy(sql, p[0].ptr, p[0].len);
   sql[p[0].len] = 0;
   return 0;
@@ -2010,36 +2060,36 @@ static int run_backup_chunk(const u8 *params, u32 param_count, int total_len, in
       !parse_u64_text(p[1].ptr, p[1].len, &first_page_u64) ||
       !parse_u64_text(p[2].ptr, p[2].len, &chunk_pages_u64)) {
     append_json_error("backup_bad_params", "backup_chunk expects decimal generation, first_page, and page_count");
-    return 1;
+    return -1;
   }
   if (first_page_u64 == 0 || chunk_pages_u64 == 0 || chunk_pages_u64 > MAX_BACKUP_CHUNK_PAGES) {
     append_json_error("backup_bad_range", "backup_chunk page range is out of bounds");
-    return 1;
+    return -1;
   }
 
   rc = load_meta();
   if (rc != SQLITE_OK) {
     append_json_error("circle_vfs_meta_failed", "could not read page VFS metadata");
-    return 1;
+    return -1;
   }
   rc = load_manifest();
   if (rc != SQLITE_OK) {
     append_json_error("circle_vfs_manifest_failed", "could not read page VFS manifest");
-    return 1;
+    return -1;
   }
   if (!meta_exists) {
     append_json_error("backup_empty_database", "database has no SQLite pages yet");
-    return 1;
+    return -1;
   }
   if (requested_generation != current_generation) {
     append_json_error("backup_generation_changed", "database generation changed during backup");
-    return 1;
+    return -1;
   }
 
   u64 last_page_u64 = first_page_u64 + chunk_pages_u64 - 1u;
   if (last_page_u64 < first_page_u64 || last_page_u64 > (u64)manifest_page_count) {
     append_json_error("backup_bad_range", "backup_chunk page range exceeds database page count");
-    return 1;
+    return -1;
   }
 
   static u8 chunk[PAGE_SIZE * MAX_BACKUP_CHUNK_PAGES];
@@ -2049,7 +2099,7 @@ static int run_backup_chunk(const u8 *params, u32 param_count, int total_len, in
     rc = read_page_from_kv(page_no, page);
     if (rc != SQLITE_OK) {
       append_json_error("backup_page_read_failed", "could not read SQLite page");
-      return 1;
+      return -1;
     }
     zero_tail_after_file_size(page_no, page, main_file_size);
   }
@@ -2067,14 +2117,45 @@ static int run_backup_chunk(const u8 *params, u32 param_count, int total_len, in
   append_cstr(",\"chunk_pages\":");
   append_i64((i64)chunk_pages_u64);
   append_cstr(",\"data_b64\":\"");
-  append_base64_bytes(chunk, (u32)(chunk_pages_u64 * PAGE_SIZE));
-  append_cstr("\"}");
-  return out_overflow ? set_json_error("response_too_large", "backup chunk exceeded contract response buffer") : 0;
+  if (out_overflow) {
+    set_json_error("response_too_large", "backup chunk header exceeded contract response buffer");
+    return -1;
+  }
+
+  /* Stream the OCWS1 frame in 49,140-byte (multiple of 3) raw slices -> 65,520 base64 bytes. */
+  const u32 raw_len = (u32)(chunk_pages_u64 * PAGE_SIZE);
+  const u32 b64_len = 4u * ((raw_len + 2u) / 3u);
+  const u32 suffix_len = 2u;
+  const u32 payload_len = out_len + b64_len + suffix_len;
+  u8 hdr[10];
+  hdr[0] = 'O'; hdr[1] = 'C'; hdr[2] = 'W'; hdr[3] = 'S'; hdr[4] = '1';
+  hdr[5] = 4;
+  put_be32(hdr + 6, payload_len);
+
+  host_response_reset();
+  if (host_response_write(hdr, sizeof(hdr)) < 0) return OCTRA_ERR_RESPONSE_WRITE;
+  if (host_response_write(out, (int)out_len) < 0) return OCTRA_ERR_RESPONSE_WRITE;
+
+  const u32 slice_raw = 49140u; /* 16380 * 3 -> 65520 base64 chars <= MAX_JSON_BYTES */
+  for (u32 off = 0; off < raw_len; off += slice_raw) {
+    u32 take = raw_len - off;
+    if (take > slice_raw) take = slice_raw;
+    out_len = 0;
+    out_overflow = 0;
+    append_base64_bytes(chunk + off, take);
+    if (out_overflow || host_response_write(out, (int)out_len) < 0) {
+      return OCTRA_ERR_RESPONSE_WRITE;
+    }
+  }
+  static const u8 suffix[2] = {'"', '}'};
+  if (host_response_write(suffix, (int)sizeof(suffix)) < 0) return OCTRA_ERR_RESPONSE_WRITE;
+  if (host_response_finish(0) < 0) return OCTRA_ERR_RESPONSE_FINISH;
+  return 0;
 }
 
-static int build_owner_write_intent_message(const char *sql, const u8 *method, u32 method_len, u64 sequence, u8 *out_msg, u32 *out_len) {
-  u32 sql_len = (u32)strlen(sql);
+static int build_owner_write_intent_message(const char *sql, u32 sql_len, const u8 *method, u32 method_len, u64 sequence, u8 *out_msg, u32 *out_len) {
   if (method_len == 0 || method_len > MAX_METHOD_BYTES) return 1;
+  if (sql_len >= MAX_SQL_BYTES) return 1;
   u32 len = OWNER_WRITE_INTENT_DOMAIN_LEN + 32u + 8u + 2u + method_len + 4u + sql_len;
   if (len > MAX_OWNER_WRITE_INTENT_BYTES) return 1;
   u32 w = 0;
@@ -2102,6 +2183,10 @@ static int verify_signed_exec_params(const u8 *params, u32 param_count, int tota
   int rc = parse_string_params(params, param_count, total_len, ptr, p, 4);
   if (rc != 0) return rc;
   if (p[0].len >= MAX_SQL_BYTES) return OCTRA_ERR_FRAME_BOUNDS;
+  if (memchr(p[0].ptr, 0, p[0].len) != (void *)0) {
+    append_auth_error("auth_bad_encoding", "signed exec SQL must not contain NUL bytes");
+    return 1;
+  }
   memcpy(sql, p[0].ptr, p[0].len);
   sql[p[0].len] = 0;
 
@@ -2125,19 +2210,11 @@ static int verify_signed_exec_params(const u8 *params, u32 param_count, int tota
 
   static u8 msg[MAX_OWNER_WRITE_INTENT_BYTES];
   u32 msg_len = 0;
-  if (build_owner_write_intent_message(sql, method, method_len, sequence, msg, &msg_len) != 0) {
+  if (build_owner_write_intent_message(sql, p[0].len, method, method_len, sequence, msg, &msg_len) != 0) {
     append_auth_error("auth_message_too_large", "signed exec message is too large");
     return 1;
   }
-  static u8 signed_msg[64 + MAX_OWNER_WRITE_INTENT_BYTES];
-  /* TweetNaCl copies the signature and message here before verifying. */
-  static u8 opened[sizeof(signed_msg)];
-  memcpy(signed_msg, sig, 64);
-  memcpy(signed_msg + 64, msg, msg_len);
-  u64 opened_len = 0;
-  if (crypto_sign_open(opened, &opened_len, signed_msg, (u64)msg_len + 64u, pubkey) != 0 ||
-      opened_len != (u64)msg_len ||
-      memcmp(opened, msg, msg_len) != 0) {
+  if (octra_ed25519_verify_detached(sig, msg, (u64)msg_len, pubkey) != 0) {
     append_auth_error("auth_bad_signature", "signed exec signature verification failed");
     return 1;
   }
@@ -2191,7 +2268,9 @@ int octra_query(int ptr, int len) {
   }
   if (streq_bytes(method, method_len, "backup_chunk")) {
     rc = run_backup_chunk(params, param_count, len, ptr);
-    return respond_json_result(0);
+    if (rc == 0) return 0;
+    if (rc < 0) return respond_json_result(0);
+    return rc;
   }
   int typed = 0;
   if (streq_bytes(method, method_len, "query_typed")) {

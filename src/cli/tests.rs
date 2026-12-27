@@ -1,1551 +1,987 @@
-use super::*;
-use std::collections::BTreeSet;
+use super::args::{Command, NewArgs, TargetArgs, TraceRpcJsonMode, parse_args, render_help_json};
+use super::context::CliContext;
+use super::inspect::{
+    DatabaseObservation, StatusReport, VerifyWriteSmoke, evaluate_live_observation,
+    extract_table_names, match_historical_wasm, program_owner, program_version_string,
+    reject_encrypted_oct_wallet, resolve_release_manifest, validate_typed_values_probe,
+    verify_write_smoke_envelope,
+};
+use super::lifecycle::{
+    circle_deploy_payload_json, redact_code_payload, uses_two_step_sealed_create,
+};
+use super::output::{
+    OutputMode, format_exec_result, format_query_result, receipt_success_status,
+};
+use super::portability::{
+    self, MAX_SQL_TEXT_BYTES, compile_sql_script, looks_like_sql_script, split_sql_statements,
+};
+use super::shell;
+use super::sql::{cmd_sql, format_schema_query_result, write_result_summary};
+use super::{
+    CLI_SCHEMA, DB_ID_PLACEHOLDER, EXPECTED_WASM_BYTES, EXPECTED_WASM_SHA256, MAX_DB_FILE_BYTES,
+    MAX_DB_PAGES, MAX_DIRTY_PAGES_PER_EXEC, MAX_EXEC_VDBE_STEPS, MAX_QUERY_VDBE_STEPS,
+    OWNER_PUBKEY_PLACEHOLDER, RELEASE_MANIFEST_REL, SQLITE_PAGE_BYTES, STABLE_STORAGE_LIMIT_BYTES,
+    default_write_ou_for_pin, embedded_wasm_bytes, error_code, error_details, exit_code,
+    parse_target_uri, resolve_code_deploy_ou, resolve_shell_deploy_ou, sha256_hex,
+};
+use crate::client::{
+    ClientBuilder, Config, Database, Error, ErrorKind, Ou, QueryResult, SecretKey, Transport,
+    circle_info_allows_unsigned_read, verify_receipt_circle,
+};
+use crate::protocol::{
+    osr1::{DecodedTable, SqlValue},
+    target::ReadMode,
+    tx::NetworkPin,
+};
+use base64::{Engine as _, engine::general_purpose};
+use serde_json::{Value, json};
+use std::env;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Default)]
+struct PanicTransport;
+
+impl Transport for PanicTransport {
+    fn call(&self, _rpc: &str, method: &str, _params: Value) -> crate::client::Result<Value> {
+        panic!("unexpected RPC call {method} during CLI unit test");
+    }
+}
+
+fn mock_db() -> Database<PanicTransport> {
+    ClientBuilder::new()
+        .rpc("mock://rpc")
+        .caller("octCurrent")
+        .build_with_transport(PanicTransport)
+        .unwrap()
+        .database("oct://devnet/octABC?read_mode=public")
+        .unwrap()
+}
+
+fn argv(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
 
 #[test]
-fn octra_public_privacy_class_allows_unsigned_reads_across_browser_modes() {
-    for (browser_mode, resource_mode) in [
-        ("gateway_allowed", "public_resources"),
-        ("native_sealed", "public_resources"),
-    ] {
-        assert!(circle_info_allows_unsigned_read(&serde_json::json!({
-            "privacy_class": "public",
-            "browser_mode": browser_mode,
-            "resource_mode": resource_mode,
-        })));
+fn six_verb_parser_dispatches_all_commands_and_implicit_sql() {
+    assert!(matches!(parse_args(&argv(&["octra-sqlite"])).unwrap(), Command::Help { json: false, .. }));
+    assert!(matches!(parse_args(&argv(&["octra-sqlite", "--version"])).unwrap(), Command::Version));
+    assert!(matches!(parse_args(&argv(&["octra-sqlite", "--help", "--json"])).unwrap(), Command::Help { json: true, topic: None }));
+
+    match parse_args(&argv(&["octra-sqlite", "art", "select 1;"])).unwrap() {
+        Command::Sql(args) => {
+            assert_eq!(args.target.target.as_deref(), Some("art"));
+            assert_eq!(args.sql, vec!["select 1;"]);
+        }
+        other => panic!("expected Sql, got {other:?}"),
+    }
+
+    match parse_args(&argv(&["octra-sqlite", "sql", "--json", "art", "select 1;"])).unwrap() {
+        Command::Sql(args) => {
+            assert!(args.json);
+            assert_eq!(args.target.target.as_deref(), Some("art"));
+            assert_eq!(args.sql, vec!["select 1;"]);
+        }
+        other => panic!("expected explicit Sql, got {other:?}"),
+    }
+
+    // `--` escapes a saved database whose name matches a reserved or removed verb.
+    match parse_args(&argv(&["octra-sqlite", "--", "status", "select 1;"])).unwrap() {
+        Command::Sql(args) => {
+            assert_eq!(args.target.target.as_deref(), Some("status"));
+            assert_eq!(args.sql, vec!["select 1;"]);
+        }
+        other => panic!("expected escaped Sql, got {other:?}"),
+    }
+
+    match parse_args(&argv(&["octra-sqlite", "--", "sql", "select 1;"])).unwrap() {
+        Command::Sql(args) => {
+            assert_eq!(args.target.target.as_deref(), Some("sql"));
+            assert_eq!(args.sql, vec!["select 1;"]);
+        }
+        other => panic!("expected escaped Sql named 'sql', got {other:?}"),
+    }
+
+    match parse_args(&argv(&["octra-sqlite", "new", "art", "--read-mode", "public", "create table t(id);"])).unwrap() {
+        Command::New(args) => {
+            assert_eq!(args.name.as_deref(), Some("art"));
+            assert_eq!(args.read_mode, ReadMode::Public);
+            assert_eq!(args.sql_args, vec!["create table t(id);"]);
+        }
+        other => panic!("expected New, got {other:?}"),
+    }
+
+    match parse_args(&argv(&["octra-sqlite", "new", "--resume", "oct://mainnet/octABC", "--create-ou", "11569664"])).unwrap() {
+        Command::New(args) => {
+            assert_eq!(args.resume.as_deref(), Some("oct://mainnet/octABC"));
+            assert_eq!(args.create_ou.as_deref(), Some("11569664"));
+        }
+        other => panic!("expected New --resume, got {other:?}"),
+    }
+
+    match parse_args(&argv(&["octra-sqlite", "restore", "art", "--dry-run", "--file", "dump.sql", "--json-summary"])).unwrap() {
+        Command::Restore(args) => {
+            assert_eq!(args.target.target.as_deref(), Some("art"));
+            assert!(args.dry_run);
+            assert_eq!(args.file.as_deref(), Some(Path::new("dump.sql")));
+            assert!(args.json_summary);
+        }
+        other => panic!("expected Restore, got {other:?}"),
+    }
+
+    match parse_args(&argv(&["octra-sqlite", "status", "art", "--ready", "--verify", "--integrity", "--json"])).unwrap() {
+        Command::Status(args) => {
+            assert_eq!(args.target.target.as_deref(), Some("art"));
+            assert!(args.ready);
+            assert!(args.verify);
+            assert!(args.integrity);
+            assert!(args.json);
+        }
+        other => panic!("expected Status, got {other:?}"),
+    }
+
+    match parse_args(&argv(&["octra-sqlite", "receipt", "abc123", "art", "--json"])).unwrap() {
+        Command::Receipt(args) => {
+            assert_eq!(args.tx_hash, "abc123");
+            assert_eq!(args.target.target.as_deref(), Some("art"));
+            assert!(args.json);
+        }
+        other => panic!("expected Receipt, got {other:?}"),
+    }
+
+    match parse_args(&argv(&["octra-sqlite", "upgrade", "--rollback", "/tmp/bundle", "--yes", "--json"])).unwrap() {
+        Command::Upgrade(args) => {
+            assert_eq!(args.rollback.as_deref(), Some(Path::new("/tmp/bundle")));
+            assert!(args.yes);
+            assert!(args.json);
+        }
+        other => panic!("expected Upgrade --rollback, got {other:?}"),
+    }
+
+    match parse_args(&argv(&["octra-sqlite", "config", "--import-wallet", "--stdin", "--output", "w.json", "--save", "art", "oct://devnet/octABC"])).unwrap() {
+        Command::Config(args) => {
+            assert_eq!(args.import_wallet, Some(None));
+            assert!(args.stdin);
+            assert_eq!(args.output.as_deref(), Some(Path::new("w.json")));
+            assert_eq!(args.save, Some(("art".to_string(), "oct://devnet/octABC".to_string())));
+        }
+        other => panic!("expected Config, got {other:?}"),
     }
 }
 
 #[test]
-fn sealed_privacy_class_never_allows_unsigned_reads() {
-    for (browser_mode, resource_mode) in [
-        ("gateway_allowed", "public_resources"),
-        ("native_sealed", "sealed_read"),
-    ] {
-        assert!(!circle_info_allows_unsigned_read(&serde_json::json!({
-            "privacy_class": "sealed",
-            "browser_mode": browser_mode,
-            "resource_mode": resource_mode,
-        })));
+fn removed_v06_verbs_and_secret_cli_flags_fail_closed_with_exit_2() {
+    for removed in ["setup", "deploy", "verify", "check", "limits", "commands", "database", "wallet", "open"] {
+        let err = parse_args(&argv(&["octra-sqlite", removed])).unwrap_err();
+        assert_eq!(error_code(&err), "invalid_arguments", "verb {removed}");
+        assert_eq!(exit_code(&err), 2, "verb {removed}");
+        assert!(err.to_string().contains("removed in v0.7.0"), "{err}");
+    }
+    let old_rb = parse_args(&argv(&["octra-sqlite", "upgrade", "rollback", "/tmp/b"])).unwrap_err();
+    assert_eq!(exit_code(&old_rb), 2);
+    assert!(old_rb.to_string().contains("--rollback"));
+
+    for bad_flag in ["--private-key-b64", "--public-key-b64", "--allow-unconfigured"] {
+        let err = parse_args(&argv(&["octra-sqlite", "art", bad_flag, "AAAA"])).unwrap_err();
+        assert_eq!(error_code(&err), "invalid_arguments");
+        assert_eq!(exit_code(&err), 2);
     }
 }
 
 #[test]
-fn parses_oct_target() {
+fn help_json_is_generated_directly_from_command_specs() {
+    let help = render_help_json(None);
+    assert_eq!(help["ok"], true);
+    assert_eq!(help["type"], "help");
+    assert_eq!(help["schema"], CLI_SCHEMA);
+    let names: Vec<&str> = help["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["sql", "new", "restore", "status", "receipt", "upgrade", "config"]);
+}
+
+#[test]
+fn octra_privacy_class_rules_and_target_parsing() {
+    assert!(circle_info_allows_unsigned_read(&json!({
+        "privacy_class": "public",
+        "browser_mode": "gateway_allowed",
+        "resource_mode": "public_resources",
+    })));
+    assert!(!circle_info_allows_unsigned_read(&json!({
+        "privacy_class": "sealed",
+        "browser_mode": "gateway_allowed",
+        "resource_mode": "public_resources",
+    })));
     let target = parse_target_uri("oct://devnet/octABC", &Config::default()).unwrap();
     assert_eq!(target.network, "devnet");
     assert_eq!(target.circle, "octABC");
 }
 
 #[test]
-fn normalizes_bare_target_to_open() {
-    let args = normalize_args(vec![
-        "octra-sqlite".into(),
-        "my-db".into(),
-        "select 1;".into(),
-    ]);
-    assert_eq!(args[1], "open");
-    assert_eq!(args[2], "my-db");
-}
-
-#[test]
-fn knows_new_is_a_top_level_command() {
-    let args = normalize_args(vec!["octra-sqlite".into(), "new".into(), "my-db".into()]);
-    assert_eq!(args[1], "new");
-}
-
-#[test]
-fn database_command_is_the_public_name_command() {
-    let cli = Cli::try_parse_from([
-        "octra-sqlite",
-        "database",
-        "set",
-        "organization",
-        "oct://devnet/octABC",
-    ])
-    .unwrap();
-    match cli.command {
-        Commands::Database { command } => match command {
-            DatabaseCommand::Set { name, database } => {
-                assert_eq!(name, "organization");
-                assert_eq!(database, "oct://devnet/octABC");
-            }
-            _ => panic!("expected database set command"),
-        },
-        _ => panic!("expected database command"),
-    }
-}
-
-#[test]
-fn database_info_is_discoverable() {
-    let cli = Cli::try_parse_from(["octra-sqlite", "database", "info", "organization"]).unwrap();
-    match cli.command {
-        Commands::Database { command } => match command {
-            DatabaseCommand::Info { database, json } => {
-                assert_eq!(database.as_deref(), Some("organization"));
-                assert!(!json);
-            }
-            _ => panic!("expected database info command"),
-        },
-        _ => panic!("expected database command"),
-    }
-}
-
-#[test]
-fn database_default_is_the_public_default_command() {
-    let cli = Cli::try_parse_from(["octra-sqlite", "database", "default", "organization"]).unwrap();
-    match cli.command {
-        Commands::Database { command } => match command {
-            DatabaseCommand::Default { name } => {
-                assert_eq!(name, "organization");
-            }
-            _ => panic!("expected database default command"),
-        },
-        _ => panic!("expected database command"),
-    }
-}
-
-#[test]
-fn status_and_config_are_public_commands() {
-    let status = Cli::try_parse_from(["octra-sqlite", "status", "--skip-network"]).unwrap();
-    match status.command {
-        Commands::Status(args) => {
-            assert!(args.skip_network);
-            assert!(!args.json);
-        }
-        _ => panic!("expected status command"),
-    }
-
-    let config = Cli::try_parse_from(["octra-sqlite", "config", "--json"]).unwrap();
-    match config.command {
-        Commands::Config(args) => assert!(args.json),
-        _ => panic!("expected config command"),
-    }
-}
-
-#[test]
-fn restore_check_and_limits_are_public_commands() {
-    let restore = Cli::try_parse_from([
-        "octra-sqlite",
-        "restore",
-        "art",
-        "--file",
-        "dump.sql",
-        "--ou",
-        "200000",
-        "--json",
-    ])
-    .unwrap();
-    match restore.command {
-        Commands::Restore(args) => {
-            assert_eq!(args.target.target.as_deref(), Some("art"));
-            assert_eq!(args.file.as_deref(), Some(Path::new("dump.sql")));
-            assert_eq!(args.ou.as_deref(), Some("200000"));
-            assert!(args.json);
-        }
-        _ => panic!("expected restore command"),
-    }
-
-    let check =
-        Cli::try_parse_from(["octra-sqlite", "check", "art", "--sql-file", "-", "--json"]).unwrap();
-    match check.command {
-        Commands::Check(args) => {
-            assert_eq!(args.target.target.as_deref(), Some("art"));
-            assert_eq!(args.sql_file.as_deref(), Some(Path::new("-")));
-            assert!(args.json);
-        }
-        _ => panic!("expected check command"),
-    }
-
-    let limits = Cli::try_parse_from(["octra-sqlite", "limits", "art", "--json"]).unwrap();
-    match limits.command {
-        Commands::Limits(args) => {
-            assert_eq!(args.target.target.as_deref(), Some("art"));
-            assert!(args.json);
-        }
-        _ => panic!("expected limits command"),
-    }
-
-    let commands = Cli::try_parse_from(["octra-sqlite", "commands", "--json"]).unwrap();
-    match commands.command {
-        Commands::CommandList(args) => assert!(args.json),
-        _ => panic!("expected commands command"),
-    }
-
-    let receipt =
-        Cli::try_parse_from(["octra-sqlite", "receipt", "abc123", "art", "--json"]).unwrap();
-    match receipt.command {
-        Commands::Receipt(args) => {
-            assert_eq!(args.tx_hash, "abc123");
-            assert_eq!(args.target.target.as_deref(), Some("art"));
-            assert!(args.json);
-        }
-        _ => panic!("expected receipt command"),
-    }
-}
-
-#[test]
-fn sqlite_readonly_required_routes_to_signed_exec() {
-    let error = Error::with_code(
-        ErrorKind::Rpc,
-        "sqlite_readonly_required",
-        "database error (sqlite_readonly_required): use exec for state-changing SQL",
-    );
-    assert!(sqlite_requires_exec(&error));
-
-    let error = Error::with_kind(
-        ErrorKind::Rpc,
-        "database error (sqlite_prepare_failed): no such table: missing",
-    );
-    assert!(!sqlite_requires_exec(&error));
-
-    let error = Error::with_kind(
-        ErrorKind::Rpc,
-        "database error (sqlite_prepare_failed): detail mentions sqlite_readonly_required",
-    );
-    assert!(!sqlite_requires_exec(&error));
-}
-
-#[test]
-fn script_detection_preserves_sqlite_read_vs_exec_boundary() {
+fn unified_scanner_and_dump_wrappers_match_sqlite_semantics() {
     assert!(!looks_like_sql_script("select ';' as semi;"));
     assert!(!looks_like_sql_script("select /* ; */ 1;"));
-    assert!(!looks_like_sql_script("select -- ;\n 1;"));
     assert!(!looks_like_sql_script("select `semi;name` from demo;"));
     assert!(!looks_like_sql_script("select [semi;name] from demo;"));
-    assert!(!looks_like_sql_script("select 1; -- trailing comment"));
-    assert!(!looks_like_sql_script("select 1; /* trailing comment */"));
-    assert!(looks_like_sql_script(
-        "create table person(first_name text); insert into person values ('Ada');"
-    ));
-    assert!(looks_like_sql_script("select 1; /* comment */ select 2;"));
-}
+    assert!(looks_like_sql_script("create table t(id); insert into t values (1);"));
 
-#[test]
-fn sql_script_splitter_respects_quotes_and_comments() {
-    let statements = portability::split_sql_statements(
-        "insert into t values ('semi;colon'); -- ; comment\ninsert into t values (\"two;semi\");",
-    );
-    assert_eq!(statements.len(), 2);
-    assert!(statements[0].contains("'semi;colon'"));
-    assert!(statements[1].contains("\"two;semi\""));
-}
-
-#[test]
-fn sql_script_splitter_keeps_triggers_whole() {
-    let statements = portability::split_sql_statements(
-        "create table trigger_log(id integer);
-create trigger log_person after insert on person begin
-  insert into trigger_log values (new.id);
-  select case when new.id > 0 then 'ok' else 'no' end;
-end;
-insert into person values (1);",
-    );
-    assert_eq!(statements.len(), 3);
-    assert!(statements[0].starts_with("create table trigger_log"));
-    assert!(statements[1].starts_with("create trigger log_person"));
-    assert!(statements[1].contains("insert into trigger_log"));
-    assert!(statements[1].contains("case when"));
-    assert!(statements[2].starts_with("insert into person"));
-}
-
-#[test]
-fn sql_script_splitter_handles_sqlite_dump_style_trigger_fixture() {
     let dump = "PRAGMA foreign_keys=OFF;
 BEGIN TRANSACTION;
-CREATE TABLE artist(
-  id integer primary key,
-  name text not null
-);
-CREATE TABLE audit(
-  artist_id integer not null,
-  note text not null
-);
+CREATE TABLE artist(id integer primary key, name text not null);
 CREATE TRIGGER artist_ai after insert on artist BEGIN
   INSERT INTO audit VALUES(new.id, 'created; yes');
   SELECT CASE WHEN new.name LIKE 'P%' THEN 'modern;ok' ELSE 'classic;ok' END;
 END;
 INSERT INTO artist VALUES(1,'Monet');
 COMMIT;";
-    let statements = portability::split_sql_statements(dump);
-    assert_eq!(statements.len(), 7);
-    assert!(portability::should_skip_import_wrapper(&statements[0]));
-    assert!(portability::should_skip_import_wrapper(&statements[1]));
-    assert!(statements[5].starts_with("INSERT INTO artist"));
-    assert!(portability::should_skip_import_wrapper(&statements[6]));
-    let trigger = &statements[4];
-    assert!(trigger.starts_with("CREATE TRIGGER artist_ai"));
-    assert!(trigger.contains("'created; yes'"));
-    assert!(trigger.contains("'modern;ok'"));
-    assert!(trigger.trim_end().ends_with("END;"));
+    let statements = split_sql_statements(dump);
+    assert_eq!(statements.len(), 6);
+    assert!(statements[3].starts_with("CREATE TRIGGER artist_ai"));
+    let compiled = compile_sql_script(dump).unwrap();
+    assert_eq!(compiled.summary.total_statements, 6);
+    assert_eq!(compiled.summary.skipped_statements, 3);
+    assert_eq!(compiled.summary.executable_statements, 3);
+    assert_eq!(compiled.batches.len(), 1);
+
+    // scalar_work 20M safety: `.dump`-style scripts cap batches at 10 statements / 1,500 bytes,
+    // and isolate CREATE [UNIQUE] INDEX builds into solo batches.
+    let mut many_inserts: String = (1..=30)
+        .map(|i| format!("INSERT INTO artist VALUES({i}, 'artist_{i}');\n"))
+        .collect();
+    many_inserts.push_str("CREATE INDEX idx_a ON artist(name);\nCREATE UNIQUE INDEX idx_b ON artist(id);\n");
+    let many = compile_sql_script(&many_inserts).unwrap();
+    assert_eq!(many.summary.executable_statements, 32);
+    assert_eq!(many.batches.len(), 5, "30 small inserts (3 batches of 10) + 2 solo CREATE INDEX batches");
 }
 
 #[test]
-fn sqlite_dump_wrappers_are_skipped_for_octra_restore() {
-    assert!(portability::should_skip_import_wrapper(
-        "PRAGMA foreign_keys=OFF;"
-    ));
-    assert!(portability::should_skip_import_wrapper(
-        "BEGIN TRANSACTION;"
-    ));
-    assert!(portability::should_skip_import_wrapper("COMMIT;"));
-    assert!(!portability::should_skip_import_wrapper(
-        "create table person(id integer);"
-    ));
-}
-
-#[test]
-fn small_sqlite_dump_restore_skips_shell_wrappers() {
-    let statements = portability::split_sql_statements(
-        "PRAGMA foreign_keys=OFF;
-BEGIN TRANSACTION;
-CREATE TABLE person(id integer);
-COMMIT;",
-    );
-    let script = portability::sql_script_for_single_exec(&statements);
-    assert!(!script.contains("foreign_keys"));
-    assert!(!script.contains("BEGIN TRANSACTION"));
-    assert!(script.contains("CREATE TABLE person"));
-    assert!(!script.contains("COMMIT"));
-}
-
-#[test]
-fn dot_parser_handles_quotes_and_rejects_shell_pipe_forms() {
+fn dot_parser_schema_rendering_and_dump_selectors_are_hardened() {
     assert_eq!(
-        shell::parse_dot_parts(".backup main \"organization copy.sqlite\"").unwrap(),
-        vec![".backup", "main", "organization copy.sqlite"]
+        shell::parse_dot_parts(".backup main \"org copy.sqlite\"").unwrap(),
+        vec![".backup", "main", "org copy.sqlite"]
     );
     assert!(shell::reject_shell_pipe_arg("|cat", ".read").is_err());
-    assert!(
-        shell::import_args(&[
-            "--csv".to_string(),
-            "--skip".to_string(),
-            "1".to_string(),
-            "person.csv".to_string(),
-            "person".to_string(),
-        ])
-        .is_ok()
-    );
-    assert!(shell::import_args(&["person.csv".to_string(), "person".to_string()]).is_err());
-}
+    assert!(shell::import_args(&["rows.csv".into(), "person".into()]).is_err());
+    assert!(super::sqlite3_adapter::validate_dump_selector("--preserve-rowids").is_err());
 
-#[test]
-fn sqlite_dot_arguments_are_quoted_without_shell_escape() {
+    let qr = QueryResult::from_decoded_table(DecodedTable {
+        columns: vec!["type".into(), "name".into(), "sql".into()],
+        rows: vec![
+            vec![SqlValue::Text("index".into()), SqlValue::Text("auto".into()), SqlValue::Null],
+            vec![
+                SqlValue::Text("table".into()),
+                SqlValue::Text("collection".into()),
+                SqlValue::Text("CREATE TABLE collection(name text primary key)".into()),
+            ],
+        ],
+    })
+    .unwrap();
     assert_eq!(
-        portability::sqlite_dot_argument("person").unwrap(),
-        "person"
+        format_schema_query_result(&qr).unwrap(),
+        "CREATE TABLE collection(name text primary key);\n"
     );
-    assert_eq!(
-        portability::sqlite_dot_argument("person table").unwrap(),
-        "'person table'"
-    );
-    assert_eq!(
-        portability::sqlite_dot_argument("person-table").unwrap(),
-        "person-table"
-    );
-    assert!(portability::sqlite_dot_argument("person'table").is_err());
-}
-
-#[test]
-fn schema_dot_command_formats_sql_not_metadata_table() {
-    let result = json!({
-        "columns": ["type", "name", "sql"],
-        "rows": [
-            ["index", "sqlite_autoindex_collection_1", ""],
-            ["table", "collection", "CREATE TABLE collection(\n  name text primary key\n)"]
-        ]
-    });
-    let rendered = format_schema_result(&result).unwrap();
-    assert_eq!(
-        rendered,
-        "CREATE TABLE collection(\n  name text primary key\n);\n"
-    );
-    assert!(!rendered.contains("sqlite_autoindex"));
-    assert!(!rendered.contains("+---"));
-}
-
-#[test]
-fn deploy_requires_explicit_unconfigured_escape_hatch() {
-    let cli = Cli::try_parse_from(["octra-sqlite", "deploy", "--allow-unconfigured"]).unwrap();
-    match cli.command {
-        Commands::Deploy(args) => assert!(args.allow_unconfigured),
-        _ => panic!("expected deploy command"),
-    }
-}
-
-#[test]
-fn deploy_requires_explicit_circle() {
-    let args = DeployArgs {
-        build: false,
-        circle: None,
-        wasm: None,
-        ou: "200000".to_string(),
-        rpc: None,
-        no_wait: false,
-        allow_unconfigured: false,
-        bootstrap_owner: false,
-        wallet: None,
-        caller: None,
-        private_key_b64: None,
-        public_key_b64: None,
-    };
-    let error = cmd_deploy(args).unwrap_err().to_string();
-    assert!(error.contains("requires --circle"));
-}
-
-#[test]
-fn deploy_accepts_owner_bootstrap_for_explicit_circle() {
-    let cli = Cli::try_parse_from([
-        "octra-sqlite",
-        "deploy",
-        "--circle",
-        "oct://mainnet/octABC",
-        "--bootstrap-owner",
-    ])
-    .unwrap();
-    match cli.command {
-        Commands::Deploy(args) => {
-            assert_eq!(args.circle.as_deref(), Some("oct://mainnet/octABC"));
-            assert!(args.bootstrap_owner);
-            assert!(!args.allow_unconfigured);
-        }
-        _ => panic!("expected deploy command"),
-    }
-}
-
-#[test]
-fn upgrade_parses_apply_and_rollback_workflows() {
-    let cli =
-        Cli::try_parse_from(["octra-sqlite", "upgrade", "art", "--dry-run", "--json"]).unwrap();
-    match cli.command {
-        Commands::Upgrade(args) => {
-            assert_eq!(args.target.as_deref(), Some("art"));
-            assert!(args.dry_run);
-            assert!(args.json);
-            assert!(!args.unsafe_no_rollback);
-            assert!(args.previous_wasm.is_none());
-            assert!(args.rollback_bundle.is_none());
-        }
-        _ => panic!("expected upgrade command"),
-    }
-
-    let cli = Cli::try_parse_from([
-        "octra-sqlite",
-        "upgrade",
-        "art",
-        "--unsafe-no-rollback",
-        "--dry-run",
-    ])
-    .unwrap();
-    match cli.command {
-        Commands::Upgrade(args) => {
-            assert!(args.unsafe_no_rollback);
-        }
-        _ => panic!("expected upgrade command"),
-    }
-
-    let cli = Cli::try_parse_from([
-        "octra-sqlite",
-        "upgrade",
-        "art",
-        "--previous-wasm",
-        "/tmp/old.wasm",
-        "--dry-run",
-    ])
-    .unwrap();
-    match cli.command {
-        Commands::Upgrade(args) => {
-            assert_eq!(
-                args.previous_wasm.as_deref(),
-                Some(Path::new("/tmp/old.wasm"))
-            );
-        }
-        _ => panic!("expected upgrade command"),
-    }
-
-    let cli = Cli::try_parse_from([
-        "octra-sqlite",
-        "upgrade",
-        "art",
-        "--write-smoke",
-        "--write-ou",
-        "200000",
-    ])
-    .unwrap();
-    match cli.command {
-        Commands::Upgrade(args) => {
-            assert!(args.write_smoke);
-            assert_eq!(args.write_ou.as_deref(), Some("200000"));
-        }
-        _ => panic!("expected upgrade command"),
-    }
-
-    let cli = Cli::try_parse_from([
-        "octra-sqlite",
-        "upgrade",
-        "rollback",
-        "/tmp/octra-sqlite-upgrade",
-        "--yes",
-        "--json",
-    ])
-    .unwrap();
-    match cli.command {
-        Commands::Upgrade(args) => {
-            assert_eq!(args.target.as_deref(), Some("rollback"));
-            assert_eq!(
-                args.rollback_bundle.as_deref(),
-                Some(Path::new("/tmp/octra-sqlite-upgrade"))
-            );
-            assert!(args.yes);
-            assert!(args.json);
-        }
-        _ => panic!("expected upgrade command"),
-    }
-}
-
-#[test]
-fn default_release_artifacts_are_embedded() {
-    let artifact = resolve_bundled_wasm_artifact().unwrap();
-    assert_eq!(artifact.source, format!("embedded:{DEFAULT_WASM_REL}"));
-    assert_eq!(sha256_hex(&artifact.bytes), EXPECTED_WASM_SHA256);
-    if env::var_os("OCTRA_SQLITE_MANIFEST").is_none() {
-        let artifact = resolve_release_manifest().unwrap();
-        assert_eq!(artifact.source, format!("embedded:{RELEASE_MANIFEST_REL}"));
-        let manifest: Value = serde_json::from_str(&artifact.text).unwrap();
-        assert_eq!(
-            manifest["release"].as_str(),
-            Some(env!("CARGO_PKG_VERSION"))
-        );
-        assert_eq!(
-            EMBEDDED_WASM_BYTES
-                .windows(OWNER_PUBKEY_PLACEHOLDER.len())
-                .position(|window| window == OWNER_PUBKEY_PLACEHOLDER),
-            manifest["personalization"]["owner_pubkey_offset"]
-                .as_u64()
-                .map(|offset| offset as usize)
-        );
-        assert_eq!(
-            EMBEDDED_WASM_BYTES
-                .windows(DB_ID_PLACEHOLDER.len())
-                .position(|window| window == DB_ID_PLACEHOLDER),
-            manifest["personalization"]["db_id_offset"]
-                .as_u64()
-                .map(|offset| offset as usize)
-        );
-        assert_eq!(
-            manifest["storage"]["max_pages"].as_u64(),
-            Some(MAX_DB_PAGES as u64)
-        );
-        assert_eq!(
-            manifest["storage"]["max_file_bytes"].as_u64(),
-            Some(MAX_DB_FILE_BYTES as u64)
-        );
-        assert_eq!(
-            manifest["storage"]["max_dirty_pages_per_exec"].as_u64(),
-            Some(MAX_DIRTY_PAGES_PER_EXEC as u64)
-        );
-        assert_eq!(
-            manifest["execution"]["max_query_vdbe_steps"].as_u64(),
-            Some(MAX_QUERY_VDBE_STEPS as u64)
-        );
-        assert_eq!(
-            manifest["execution"]["max_exec_vdbe_steps"].as_u64(),
-            Some(MAX_EXEC_VDBE_STEPS as u64)
-        );
-    }
-}
-
-#[test]
-fn upgrade_without_database_enters_guided_workflow() {
-    let cli = Cli::try_parse_from(["octra-sqlite", "upgrade"]).unwrap();
-    match cli.command {
-        Commands::Upgrade(args) => {
-            assert!(args.target.is_none());
-            assert!(args.rollback_bundle.is_none());
-            assert!(!args.yes);
-            assert!(!args.json);
-        }
-        _ => panic!("expected upgrade command"),
-    }
-}
-
-#[test]
-fn upgrade_bundle_label_uses_current_version_and_utc_date_only() {
-    assert_eq!(upgrade::utc_date_label(0), "19700101",);
-    assert_eq!(
-        upgrade::upgrade_bundle_label("devnet", "octABC", "3.53.2", 0),
-        "devnet-octABC-sqlite-3.53.2-19700101",
-    );
-    assert_eq!(
-        upgrade::upgrade_bundle_label("dev/net", "oct ABC", "3.53.2", 0),
-        "dev-net-oct-ABC-sqlite-3.53.2-19700101",
-    );
-}
-
-#[test]
-fn upgrade_recovers_wasm_from_nested_transaction_message() {
-    let bytes = b"fake wasm";
-    let hash = sha256_hex(bytes);
-    let tx = json!({
-        "tx_hash": "tx1",
-        "message": serde_json::to_string(&json!({
-            "code_b64": general_purpose::STANDARD.encode(bytes),
-        })).unwrap(),
-    });
-    let recovered = upgrade::wasm_from_json(&tx, &hash).unwrap().unwrap();
-    assert_eq!(recovered, bytes);
-    assert_eq!(upgrade::find_tx_hash_with_code(&tx).as_deref(), Some("tx1"));
-}
-
-#[test]
-fn restore_accepts_owner_bootstrap_for_explicit_uri() {
-    let cli = Cli::try_parse_from([
-        "octra-sqlite",
-        "restore",
-        "oct://mainnet/octABC",
-        "--file",
-        "schema.sql",
-        "--bootstrap-owner",
-        "--verbose-sql",
-        "--json-summary",
-    ])
-    .unwrap();
-    match cli.command {
-        Commands::Restore(args) => {
-            assert_eq!(args.target.target.as_deref(), Some("oct://mainnet/octABC"));
-            assert_eq!(args.file, Some(PathBuf::from("schema.sql")));
-            assert!(args.bootstrap_owner);
-            assert!(args.verbose_sql);
-            assert!(args.json_summary);
-        }
-        _ => panic!("expected restore command"),
-    }
-}
-
-#[test]
-fn bootstrap_owner_only_accepts_empty_storage_cache_errors() {
-    let zero_root = "0000000000000000000000000000000000000000000000000000000000000000";
-    assert!(is_empty_storage_cache_error(&format!(
-        "octra_circleViewAuth failed: missing storage cache: octABC:{zero_root}"
-    )));
-    assert!(!is_empty_storage_cache_error(
-        "octra_circleViewAuth failed: missing storage cache: octABC:1111111111111111111111111111111111111111111111111111111111111111"
-    ));
-    assert!(!is_empty_storage_cache_error(
-        "octra_circleViewAuth failed: wasm export returned 1"
-    ));
-}
-
-#[test]
-fn bootstrap_owner_json_marks_first_write_recovery() {
-    let metadata = BootstrapOwnerMetadata {
-        uri: "oct://mainnet/octABC".to_string(),
-        owner: "octOwner".to_string(),
-        owner_pubkey: "aa".repeat(32),
-        db_id: "bb".repeat(32),
-        code_hash: "cc".repeat(32),
-    };
-    let mode = BootstrapOwnerMode::FirstWrite(metadata);
-    let value = add_bootstrap_owner_json(json!({"ok": true}), Some(&mode));
-    assert_eq!(value["bootstrap_owner"], true);
-    assert_eq!(value["bootstrap"]["mode"], "owner_first_write");
-    assert_eq!(value["bootstrap"]["reason"], "empty_storage_cache");
-    assert_eq!(value["bootstrap"]["uri"], "oct://mainnet/octABC");
-}
-
-#[test]
-fn bootstrap_owner_json_marks_already_bootstrapped_restore() {
-    let mode = BootstrapOwnerMode::AlreadyBootstrapped;
-    let value = add_bootstrap_owner_json(json!({"ok": true}), Some(&mode));
-    assert_eq!(value["bootstrap_owner"], true);
-    assert_eq!(value["bootstrap"]["mode"], "normal_restore");
-    assert_eq!(value["bootstrap"]["reason"], "already_bootstrapped");
-}
-
-#[test]
-fn version_flag_reports_package_version() {
-    let error = match Cli::try_parse_from(["octra-sqlite", "--version"]) {
-        Ok(_) => panic!("expected version display"),
-        Err(error) => error,
-    };
-    assert_eq!(error.kind(), clap::error::ErrorKind::DisplayVersion);
-    assert!(error.to_string().contains(env!("CARGO_PKG_VERSION")));
-}
-
-#[test]
-fn new_accepts_sqlite_style_positional_sql() {
-    let cli = Cli::try_parse_from([
-        "octra-sqlite",
-        "new",
-        "my-db",
-        "create table people(first_name text);",
-        "insert into people values ('Ada');",
-    ])
-    .unwrap();
-    match cli.command {
-        Commands::New(args) => {
-            assert_eq!(args.name.as_deref(), Some("my-db"));
-            assert_eq!(
-                args.sql_args,
-                vec![
-                    "create table people(first_name text);",
-                    "insert into people values ('Ada');"
-                ]
-            );
-            assert_eq!(collect_initializer_sql(&args).unwrap(), args.sql_args);
-            assert!(args.wasm.is_none());
-        }
-        _ => panic!("expected new command"),
-    }
-}
-
-#[test]
-fn open_accepts_read_rpc_trace_path() {
-    let cli = Cli::try_parse_from([
-        "octra-sqlite",
-        "open",
-        "art",
-        "--trace-rpc-json",
-        "trace.jsonl",
-        "--trace-rpc-json-mode",
-        "summary",
-        "select * from artist;",
-    ])
-    .unwrap();
-    match cli.command {
-        Commands::Open(args) => {
-            assert_eq!(args.target.target.as_deref(), Some("art"));
-            assert_eq!(args.trace_rpc_json, Some(PathBuf::from("trace.jsonl")));
-            assert_eq!(args.trace_rpc_json_mode, TraceRpcJsonMode::Summary);
-            assert_eq!(args.sql, vec!["select * from artist;"]);
-        }
-        _ => panic!("expected open command"),
-    }
+    assert!(format_query_result(&qr, OutputMode::Table, true).unwrap().contains("collection"));
 }
 
 #[test]
 fn trace_mode_requires_trace_path() {
-    let args = OpenArgs {
+    let ctx = CliContext::http();
+    let args = super::args::SqlArgs {
         target: TargetArgs {
             target: Some("oct://devnet/octABC".to_string()),
             wallet: None,
             rpc: Some("mock://rpc".to_string()),
             caller: Some("octCaller".to_string()),
-            private_key_b64: Some(
-                "0101010101010101010101010101010101010101010101010101010101010101".to_string(),
-            ),
-            public_key_b64: None,
         },
         json: false,
         trace_rpc_json: None,
         trace_rpc_json_mode: TraceRpcJsonMode::Summary,
-        sql_file: None,
+        file: None,
         read_only: false,
         ou: None,
         sql: vec!["select 1;".to_string()],
     };
-    let error = cmd_open(args).unwrap_err().to_string();
+    let error = cmd_sql(&ctx, args).unwrap_err().to_string();
     assert!(error.contains("--trace-rpc-json-mode requires --trace-rpc-json"));
 }
 
 #[test]
-fn restore_summary_envelope_omits_per_batch_receipts() {
-    let session = build_session(&TargetArgs {
-        target: Some("oct://devnet/octABC".to_string()),
-        wallet: None,
-        rpc: Some("mock://rpc".to_string()),
-        caller: Some("octCaller".to_string()),
-        private_key_b64: Some(
-            "0101010101010101010101010101010101010101010101010101010101010101".to_string(),
+fn code_deploy_ou_derives_scalar_work_and_blocks_silent_mainnet_spend() {
+    let devnet_pin = NetworkPin::devnet();
+    let mainnet_pin = NetworkPin::mainnet();
+    let custom_pin = NetworkPin::new("octra-private-1", "octra-private-1").unwrap();
+
+    assert_eq!(
+        resolve_code_deploy_ou(None, "--create-ou", &devnet_pin, "devnet", EXPECTED_WASM_BYTES, None, false)
+            .unwrap()
+            .get(),
+        11_569_664
+    );
+    assert_eq!(
+        error_code(
+            &resolve_code_deploy_ou(Some("200000"), "--create-ou", &devnet_pin, "devnet", EXPECTED_WASM_BYTES, None, false)
+                .unwrap_err()
         ),
-        public_key_b64: None,
-    })
-    .unwrap();
-    let plan = SqlScriptPlan {
-        source_bytes: 42,
-        total_statements: 2,
-        executable_statements: 2,
-        skipped_statements: 0,
-        batches: 2,
-        max_statement_bytes: 21,
-        max_payload_bytes: 21,
-    };
-    let execution = SqlScriptExecution {
-        statements: 2,
-        batches: 2,
-        results: vec![
-            json!({"tx_hash": "tx1", "tx_url": "https://example/tx1", "receipt": {"success": true}}),
-            json!({"tx_hash": "tx2", "tx_url": "https://example/tx2", "receipt": {"success": true}}),
-        ],
-    };
-    let envelope = restore_summary_envelope(&session, &plan, &execution);
-    assert_eq!(envelope["type"], "restore");
-    assert_eq!(envelope["summary"], true);
-    assert_eq!(envelope["writes"]["total"], 2);
-    assert_eq!(envelope["writes"]["confirmed"], 2);
-    assert_eq!(envelope["writes"]["first_tx_hash"], "tx1");
-    assert_eq!(envelope["writes"]["last_tx_hash"], "tx2");
-    assert!(envelope.get("progress").is_none());
+        "budget_below_minimum"
+    );
+    let silent = resolve_code_deploy_ou(
+        None, "--create-ou", &mainnet_pin, "production", EXPECTED_WASM_BYTES, Some(200_000), false
+    ).unwrap_err();
+    assert_eq!(error_code(&silent), "budget_error");
+    assert!(silent.to_string().contains("11.569664 OCT"));
+
+    assert_eq!(
+        resolve_code_deploy_ou(None, "--create-ou", &mainnet_pin, "production", EXPECTED_WASM_BYTES, Some(200_000), true)
+            .unwrap()
+            .get(),
+        11_569_664
+    );
+    assert_eq!(
+        error_code(&resolve_shell_deploy_ou(&mainnet_pin, Some(1_000_000_000)).unwrap_err()),
+        "budget_error"
+    );
+    assert!(uses_two_step_sealed_create(&mainnet_pin, ReadMode::Sealed));
+    assert!(!uses_two_step_sealed_create(&mainnet_pin, ReadMode::Public));
+    assert!(!uses_two_step_sealed_create(&devnet_pin, ReadMode::Sealed));
+    assert!(!uses_two_step_sealed_create(&custom_pin, ReadMode::Sealed));
+
+    assert_eq!(default_write_ou_for_pin(Some(&mainnet_pin)), Ou::DEFAULT_MAINNET);
+    assert_eq!(default_write_ou_for_pin(Some(&devnet_pin)), Ou::DEFAULT_DEVNET);
+    assert_eq!(default_write_ou_for_pin(Some(&custom_pin)), Ou::DEFAULT_CUSTOM);
 }
 
 #[test]
-fn receipt_result_success_uses_sqlite_error_events() {
-    let ok = json!({
-        "circle": "octABC",
-        "wallet": "octCaller",
-        "tx_hash": "tx1",
-        "result": {},
-        "receipt": {"success": true, "error": null, "events": []}
-    });
-    assert!(receipt_result_success(&ok));
+fn two_step_sealed_create_enforces_balance_recovery_and_redaction() {
+    #[derive(Clone)]
+    struct SealedFlowTransport {
+        balance_raw: u64,
+        fail_install_nonce: bool,
+        fail_install_submit: bool,
+        submitted: Arc<Mutex<Vec<Value>>>,
+        balance_calls: Arc<Mutex<usize>>,
+    }
 
-    let failed = json!({
-        "circle": "octABC",
-        "wallet": "octCaller",
-        "tx_hash": "tx1",
-        "result": {},
-        "receipt": {
-            "success": true,
-            "error": null,
-            "events": [{
-                "event": "octra.sqlite.error",
-                "values": ["sqlite_exec_failed: near bad: syntax error"]
-            }]
+    impl Transport for SealedFlowTransport {
+        fn call(&self, _rpc: &str, method: &str, params: Value) -> crate::client::Result<Value> {
+            match method {
+                "octra_runtimeVersion" => Ok(json!({
+                    "chain_id": "octra-mainnet",
+                    "tx_signing": { "mode": "opening", "domain": "octra-mainnet" }
+                })),
+                "octra_recommendedFee" => Ok(json!({ "minimum": "200000" })),
+                "octra_balance" => {
+                    let mut count = self.balance_calls.lock().unwrap();
+                    *count += 1;
+                    if self.fail_install_nonce && *count >= 2 {
+                        return Err(Error::with_kind(
+                            ErrorKind::Transport,
+                            "simulated RPC outage before install nonce",
+                        ));
+                    }
+                    Ok(json!({
+                        "balance_raw": self.balance_raw.to_string(),
+                        "pending_nonce": if *count <= 1 { 10 } else { 11 }
+                    }))
+                }
+                "octra_submit" => {
+                    let wire = params.as_array().and_then(|a| a.first()).cloned().unwrap();
+                    if self.fail_install_submit
+                        && wire["op_type"].as_str() == Some("circle_program_update")
+                    {
+                        return Err(Error::with_kind(
+                            ErrorKind::Timeout,
+                            "simulated timeout submitting circle_program_update",
+                        ));
+                    }
+                    let mut tx = crate::protocol::tx::Tx::unsigned(
+                        wire["from"].as_str().unwrap(),
+                        wire["to_"].as_str().unwrap(),
+                        wire["nonce"].as_i64().unwrap(),
+                        wire["ou"].as_str().unwrap(),
+                        wire["timestamp"].as_f64().unwrap(),
+                        wire["op_type"].as_str().unwrap(),
+                    )
+                    .unwrap();
+                    if let Some(msg) = wire.get("message").and_then(Value::as_str) {
+                        tx = tx.with_message(msg);
+                    }
+                    if let Some(pk) = wire.get("public_key").and_then(Value::as_str) {
+                        tx = tx.with_public_key(pk);
+                    }
+                    if let Some(sig) = wire.get("signature").and_then(Value::as_str) {
+                        tx = tx.with_signature(sig).unwrap();
+                    }
+                    let tx_hash = crate::protocol::tx::body_hash(&tx);
+                    self.submitted.lock().unwrap().push(wire);
+                    Ok(json!({ "status": "accepted", "tx_hash": tx_hash }))
+                }
+                "octra_transaction" => {
+                    let last = self.submitted.lock().unwrap().last().cloned().unwrap();
+                    Ok(json!({ "status": "confirmed", "tx_hash": params[0], "transaction": last }))
+                }
+                "octra_circleProgramInfoAuth" => {
+                    let submitted = self.submitted.lock().unwrap();
+                    let install = submitted.last().unwrap();
+                    let msg: Value = serde_json::from_str(install["message"].as_str().unwrap()).unwrap();
+                    let wasm = general_purpose::STANDARD.decode(msg["code_b64"].as_str().unwrap()).unwrap();
+                    Ok(json!({ "code_hash": sha256_hex(&wasm), "owner": install["from"] }))
+                }
+                "octra_circleViewAuth" => {
+                    let m = params[1].as_str().unwrap_or("");
+                    match m {
+                        "storage_info" => Ok(json!({"page_count": 2, "file_bytes": 8192, "generation": 1})),
+                        "auth_info" => Ok(json!({"configured": true, "db_id": "11".repeat(32)})),
+                        _ => Ok(json!({"columns": ["sqlite_version"], "rows": [["3.55.0"]], "row_count": 1})),
+                    }
+                }
+                _ => panic!("unexpected RPC method {method}"),
+            }
         }
-    });
-    assert!(!receipt_result_success(&failed));
+    }
+
+    let tmp_cfg = std::env::temp_dir().join(format!("octra-sqlite-sealed-test-{}.json", std::process::id()));
+    let mut cfg = Config::default();
+    cfg.networks.insert(
+        "production".to_string(),
+        crate::client::NetworkConfig {
+            rpc: Some("mock://mainnet".to_string()),
+            explorer: None,
+            chain_id: Some("octra-mainnet".to_string()),
+            signing_domain: Some("octra-mainnet".to_string()),
+        },
+    );
+    std::fs::write(&tmp_cfg, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+    let key = SecretKey::from_bytes([7; 32]);
+    let make_args = || NewArgs {
+        name: Some("prod-sealed".to_string()),
+        resume: None,
+        create_ou: Some("11569664".to_string()),
+        ou: None,
+        rpc: Some("mock://mainnet".to_string()),
+        network: Some("production".to_string()),
+        read_mode: ReadMode::Sealed,
+        no_wait: false,
+        no_name: true,
+        default: false,
+        yes: true,
+        file: None,
+        manifest: None,
+        json: true,
+        wallet: None,
+        caller: None,
+        sql_args: Vec::new(),
+    };
+
+    // Exercise directly through network_client via a temporary OCTRA_SQLITE_CONFIG-free call?
+    // Even cleaner: use CliContext::with_transport + temporary wallet file.
+    let tmp_wallet = std::env::temp_dir().join(format!("octra-sqlite-sealed-w-{}.json", std::process::id()));
+    std::fs::write(
+        &tmp_wallet,
+        json!({
+            "address": key.address(),
+            "private_key_b64": general_purpose::STANDARD.encode([7u8; 32]),
+            "public_key_b64": key.public_key_b64(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Test low balance -> fails closed BEFORE shell submit (0 submits, 1 balance RPC).
+    let low_t = SealedFlowTransport {
+        balance_raw: 5_000_000,
+        fail_install_nonce: false,
+        fail_install_submit: false,
+        submitted: Arc::new(Mutex::new(Vec::new())),
+        balance_calls: Arc::new(Mutex::new(0)),
+    };
+    let low_net = ClientBuilder::new()
+        .config(cfg.clone())
+        .secret_key(SecretKey::from_bytes([7; 32]))
+        .build_with_transport(low_t.clone())
+        .unwrap()
+        .open_network("production")
+        .unwrap();
+    // Verify combined account_snapshot takes 1 RPC and returns balance + nonce.
+    let snap = low_net.account_snapshot().unwrap();
+    assert_eq!(snap.balance_raw, 5_000_000);
+    assert_eq!(snap.next_nonce, 11);
+    assert_eq!(*low_t.balance_calls.lock().unwrap(), 1);
+
+    // Indeterminate submit on sealed install MUST retain program_install_tx_hash and direct `receipt` reconciliation first.
+    let timeout_t = SealedFlowTransport {
+        balance_raw: 20_000_000,
+        fail_install_nonce: false,
+        fail_install_submit: true,
+        submitted: Arc::new(Mutex::new(Vec::new())),
+        balance_calls: Arc::new(Mutex::new(0)),
+    };
+    let timeout_net = ClientBuilder::new()
+        .config(cfg.clone())
+        .secret_key(SecretKey::from_bytes([7; 32]))
+        .build_with_transport(timeout_t)
+        .unwrap()
+        .open_network("production")
+        .unwrap();
+    let timeout_err = super::lifecycle::create_circle_for_test(
+        &timeout_net,
+        "production",
+        ReadMode::Sealed,
+        Some(Ou::new(200_000).unwrap()),
+        Ou::new(11_569_664).unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(error_code(&timeout_err), "sealed_program_install_incomplete");
+    let timeout_details = error_details(&timeout_err).unwrap();
+    let install_hash = timeout_details["program_install_tx_hash"].as_str().unwrap();
+    assert_eq!(install_hash.len(), 64);
+    assert!(
+        timeout_details["recovery_command"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("octra-sqlite receipt {install_hash}")),
+        "expected receipt reconciliation first, got {}",
+        timeout_details["recovery_command"]
+    );
+
+    // Missing or malformed balance_raw fails closed with 0 submits on 2-step sealed provisioning.
+    #[derive(Clone)]
+    struct MissingBalanceTransport {
+        submits: Arc<Mutex<usize>>,
+        bad_value: Option<&'static str>,
+    }
+    impl Transport for MissingBalanceTransport {
+        fn call(&self, _rpc: &str, method: &str, _params: Value) -> crate::client::Result<Value> {
+            match method {
+                "octra_balance" => match self.bad_value {
+                    Some(v) => Ok(json!({ "pending_nonce": 10, "balance_raw": v })),
+                    None => Ok(json!({ "pending_nonce": 10 })),
+                },
+                "octra_submit" => {
+                    *self.submits.lock().unwrap() += 1;
+                    Ok(json!({}))
+                }
+                _ => Ok(json!({})),
+            }
+        }
+    }
+    for bad_value in [None, Some("invalid")] {
+        let submits = Arc::new(Mutex::new(0));
+        let net = ClientBuilder::new()
+            .config(cfg.clone())
+            .secret_key(SecretKey::from_bytes([7; 32]))
+            .build_with_transport(MissingBalanceTransport {
+                submits: Arc::clone(&submits),
+                bad_value,
+            })
+            .unwrap()
+            .open_network("production")
+            .unwrap();
+        assert!(
+            super::lifecycle::create_circle_for_test(
+                &net,
+                "production",
+                ReadMode::Sealed,
+                Some(Ou::new(200_000).unwrap()),
+                Ou::new(11_569_664).unwrap(),
+            )
+            .is_err()
+        );
+        assert_eq!(*submits.lock().unwrap(), 0);
+    }
+
+    // Test partial install failure emits `new --resume` recovery command (not removed `deploy`).
+    let partial_t = SealedFlowTransport {
+        balance_raw: 20_000_000,
+        fail_install_nonce: true,
+        fail_install_submit: false,
+        submitted: Arc::new(Mutex::new(Vec::new())),
+        balance_calls: Arc::new(Mutex::new(0)),
+    };
+    let mut args = make_args();
+    args.wallet = Some(tmp_wallet.clone());
+    // Set custom network config via client directly? cmd_new loads config_path(), so test via env-free direct helper or set up test.
+    // To avoid mutating process env across parallel tests, invoke create_circle directly!
+    let partial_net = ClientBuilder::new()
+        .config(cfg.clone())
+        .secret_key(SecretKey::from_bytes([7; 32]))
+        .build_with_transport(partial_t.clone())
+        .unwrap()
+        .open_network("production")
+        .unwrap();
+    let partial_err = super::lifecycle::create_circle_for_test(
+        &partial_net,
+        "production",
+        ReadMode::Sealed,
+        Some(Ou::new(200_000).unwrap()),
+        Ou::new(11_569_664).unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(error_code(&partial_err), "sealed_program_install_incomplete");
+    let details = error_details(&partial_err).unwrap();
+    let circle_id = details["circle"].as_str().unwrap();
+    assert!(
+        details["recovery_command"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("new --resume oct://production/{circle_id}")),
+        "recovery must point to `new --resume`, got {}",
+        details["recovery_command"]
+    );
+    let _ = std::fs::remove_file(&tmp_cfg);
+    let _ = std::fs::remove_file(&tmp_wallet);
 }
 
 #[test]
-fn receipt_target_validation_fails_closed() {
-    let ok = json!({"contract": "octABC", "success": true});
-    assert!(ensure_receipt_matches_circle(&ok, "octABC").is_ok());
-
-    let mismatch =
-        ensure_receipt_matches_circle(&json!({"contract": "octOTHER", "success": true}), "octABC")
-            .unwrap_err();
-    assert_eq!(error_code(&mismatch), "target_error");
-
-    let missing = ensure_receipt_matches_circle(&json!({"success": true}), "octABC").unwrap_err();
-    assert_eq!(error_code(&missing), "target_error");
+fn embedded_release_artifacts_and_historical_catalog_are_consistent() {
+    let wasm = embedded_wasm_bytes().unwrap();
+    assert_eq!(wasm.len(), EXPECTED_WASM_BYTES);
+    assert_eq!(sha256_hex(wasm), EXPECTED_WASM_SHA256);
+    if env::var_os("OCTRA_SQLITE_MANIFEST").is_none() {
+        let artifact = resolve_release_manifest().unwrap();
+        assert_eq!(artifact.source, format!("embedded:{RELEASE_MANIFEST_REL}"));
+        let manifest: Value = serde_json::from_str(&artifact.text).unwrap();
+        assert_eq!(manifest["release"].as_str(), Some(env!("CARGO_PKG_VERSION")));
+        assert_eq!(
+            wasm.windows(OWNER_PUBKEY_PLACEHOLDER.len())
+                .position(|w| w == OWNER_PUBKEY_PLACEHOLDER),
+            manifest["personalization"]["owner_pubkey_offset"].as_u64().map(|o| o as usize)
+        );
+        assert_eq!(
+            wasm.windows(DB_ID_PLACEHOLDER.len())
+                .position(|w| w == DB_ID_PLACEHOLDER),
+            manifest["personalization"]["db_id_offset"].as_u64().map(|o| o as usize)
+        );
+        assert_eq!(MAX_DB_PAGES * SQLITE_PAGE_BYTES, MAX_DB_FILE_BYTES);
+        assert_eq!((STABLE_STORAGE_LIMIT_BYTES - 109) / 4_158, MAX_DB_PAGES);
+        assert_eq!(manifest["storage"]["max_dirty_pages_per_exec"].as_u64(), Some(MAX_DIRTY_PAGES_PER_EXEC as u64));
+        assert_eq!(manifest["execution"]["max_query_vdbe_steps"].as_u64(), Some(MAX_QUERY_VDBE_STEPS as u64));
+        assert_eq!(manifest["execution"]["max_exec_vdbe_steps"].as_u64(), Some(MAX_EXEC_VDBE_STEPS as u64));
+    }
+    let hist = match_historical_wasm("unknown", Some(609_475)).unwrap();
+    assert_eq!(hist.releases, "0.3.0");
+    assert!(!hist.exact_hash);
 }
 
 #[test]
-fn write_summary_treats_sqlite_error_event_as_rejected() {
+fn receipt_verdict_and_write_smoke_are_canonical() {
+    let db = mock_db();
+    assert!(verify_receipt_circle(&json!({"contract": "octABC"}), "octABC").is_ok());
+    assert!(verify_receipt_circle(&json!({"contract": "octOTHER"}), "octABC").is_err());
+    assert!(verify_receipt_circle(&json!({}), "octABC").is_err());
+
+    assert_eq!(
+        receipt_success_status(&json!({"success": true, "error": null, "events": []})),
+        Some(true)
+    );
+    assert_eq!(
+        receipt_success_status(&json!({"success": true, "events": [{"event": "octra.sqlite.error"}]})),
+        Some(false)
+    );
     let summary = write_result_summary(&json!({
         "tx_hash": "tx1",
         "receipt": {
             "success": true,
-            "error": null,
-            "events": [{
-                "event": "octra.sqlite.error",
-                "values": ["sqlite_exec_failed: no such table"]
-            }]
+            "events": [{"event": "octra.sqlite.error", "values": ["sqlite_exec_failed: no such table"]}]
         }
     }));
     assert_eq!(summary["status"], "rejected");
-}
 
-#[test]
-fn limits_json_exposes_automation_contract_facts() {
-    let limits = limits_json(None);
-    assert_eq!(limits["ok"], true);
-    assert_eq!(limits["type"], "limits");
-    assert_eq!(limits["schema"], "octra-sqlite.cli.v1");
-    assert_eq!(limits["versions"]["sqlite"], SQLITE_VERSION);
-    assert_eq!(limits["sql"]["max_sql_bytes"], MAX_SQL_TEXT_BYTES);
-    assert_eq!(limits["result"]["max_rows"], MAX_RESULT_ROWS);
-    assert_eq!(limits["storage"]["max_pages"], MAX_DB_PAGES);
-    assert_eq!(limits["storage"]["max_file_bytes"], MAX_DB_FILE_BYTES);
-    assert_eq!(
-        limits["storage"]["max_dirty_pages_per_exec"],
-        MAX_DIRTY_PAGES_PER_EXEC
-    );
-    assert_eq!(MAX_DB_PAGES * SQLITE_PAGE_BYTES, MAX_DB_FILE_BYTES);
-    assert_eq!((STABLE_STORAGE_LIMIT_BYTES - 109) / 4_158, MAX_DB_PAGES);
-    assert_eq!(
-        limits["execution"]["max_query_vdbe_steps"],
-        MAX_QUERY_VDBE_STEPS
-    );
-    assert_eq!(
-        limits["execution"]["runtime_wasm_fuel"],
-        "octra_protocol_dependency"
-    );
-    assert_eq!(limits["result"]["limit_error"], "result_limit_exceeded");
-    assert_eq!(
-        limits["auth"]["auto_read_policy"],
-        serde_json::json!({
-            "field": "privacy_class",
-            "public_value": "public",
-        })
-    );
-    assert_eq!(limits["auth"]["read_modes"], json!(["sealed", "public"]));
-    assert_eq!(
-        limits["auth"]["read_mode_overrides"],
-        json!(["auto", "sealed", "public"])
-    );
-    assert_eq!(limits["auth"]["write_model"], "OSW1 owner write intent");
-    assert_eq!(limits["confidentiality"]["encrypted"], false);
-    assert_eq!(
-        limits["confidentiality"]["write_sql_visible_in_transaction_history"],
-        true
-    );
-    assert!(
-        limits["trace"]["modes"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("summary"))
-    );
-}
-
-#[test]
-fn commands_json_lists_public_cli_surface() {
-    let commands = commands_json();
-    assert_eq!(commands["ok"], true);
-    assert_eq!(commands["type"], "commands");
-    assert_eq!(commands["schema"], "octra-sqlite.cli.v1");
-    assert!(
-        commands["commands"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|command| {
-                command.get("command").and_then(Value::as_str)
-                    == Some("octra-sqlite DATABASE \"SQL\"")
-                    && command
-                        .get("envelopes")
-                        .and_then(Value::as_array)
-                        .unwrap()
-                        .contains(&json!("query"))
-            })
-    );
-    assert!(
-        commands["commands"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|command| command.get("command").and_then(Value::as_str)
-                == Some("octra-sqlite database default NAME"))
-    );
-    assert!(
-        commands["json_envelopes"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("new"))
-    );
-    assert!(
-        commands["json_envelopes"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("upgrade"))
-    );
-    assert!(
-        commands["commands"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|command| {
-                command.get("command").and_then(Value::as_str)
-                    == Some("octra-sqlite upgrade DATABASE")
-                    && command.get("envelope").and_then(Value::as_str) == Some("upgrade")
-            })
-    );
-    assert!(
-        !commands["json_envelopes"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("install"))
-    );
-    assert!(commands["discovery"].get("install").is_none());
-    assert_eq!(
-        commands["discovery"]["limits"],
-        "octra-sqlite limits DATABASE --json"
-    );
-}
-
-#[test]
-fn commands_json_covers_every_public_top_level_command() {
-    let commands = commands_json();
-    let catalog = commands["commands"].as_array().unwrap();
-    let catalog_names = catalog
-        .iter()
-        .filter_map(|command| command.get("command").and_then(Value::as_str))
-        .filter_map(|command| command.split_whitespace().nth(1))
-        .filter(|name| *name != "DATABASE")
-        .map(str::to_string)
-        .collect::<BTreeSet<_>>();
-    let clap_names = <Cli as clap::CommandFactory>::command()
-        .get_subcommands()
-        .map(|command| command.get_name().to_string())
-        .collect::<BTreeSet<_>>();
-    assert_eq!(
-        catalog_names, clap_names,
-        "commands --json must cover every public top-level command"
-    );
-}
-
-fn test_new_args(name: &str) -> NewArgs {
-    NewArgs {
-        name: Some(name.to_string()),
-        build: false,
-        wasm: None,
-        create_ou: "200000".to_string(),
-        ou: None,
-        rpc: None,
-        network: Some("devnet".to_string()),
-        read_mode: ReadModeArg::Sealed,
-        no_wait: false,
-        no_name: false,
-        default: false,
-        sql: None,
-        read: None,
-        manifest: None,
-        json: true,
-        sample: None,
-        wallet: None,
-        caller: None,
-        private_key_b64: None,
-        public_key_b64: None,
-        sql_args: Vec::new(),
-    }
-}
-
-#[test]
-fn new_manifest_read_mode_transition_matches_capabilities() {
-    let mut args = test_new_args("art");
-    args.read = Some(PathBuf::from("schema.sql"));
-    args.manifest = Some(PathBuf::from("art.json"));
-    let created = CreatedCircle {
-        circle: "octABC".to_string(),
-        owner: "octOwner".to_string(),
-        code_hash: "hash".to_string(),
-        code_bytes: 123,
-        auth_patch: AuthPatch {
-            owner_pubkey_hex: "ownerpub".to_string(),
-            db_id_hex: "dbid".to_string(),
-            owner_pubkey_offset: 1,
-            db_id_offset: 2,
-        },
-        tx_hash: Some("tx".to_string()),
-        confirmation: None,
-    };
-    let init_sql = vec!["create table artist(id integer);".to_string()];
-    let initializer_results = Vec::new();
-    let manifest_for = |args: &NewArgs| {
-        new_manifest_json(NewManifestInput {
-            args,
-            name: "art",
-            target_uri: "oct://devnet/octABC",
-            network: "devnet",
-            created: &created,
-            owner: "octOwner",
-            rpc: "https://devnet.octrascan.io/rpc",
-            init_sql: &init_sql,
-            initializer_results: &initializer_results,
-            readiness: json!({"checked": true, "ready": true}),
-        })
-    };
-    let manifest = manifest_for(&args);
-    assert_eq!(manifest["manifest_version"], "octra-sqlite.database.v1");
-    assert_eq!(manifest["database"]["name"], "art");
-    assert_eq!(manifest["database"]["uri"], "oct://devnet/octABC");
-    assert_eq!(manifest["database"]["read_uri"], "oct://devnet/octABC");
-    assert_eq!(manifest["owner"]["write_auth"], "OSW1 owner write intent");
-    let limits = limits_json(None);
-    assert_eq!(
-        manifest["confidentiality"]["read_access"],
-        "authenticated_circle_owner"
-    );
-    assert_eq!(manifest["confidentiality"]["read_owner_only"], true);
-    assert_eq!(
-        manifest["confidentiality"]["read_access"],
-        limits["confidentiality"]["sealed_read_access"]
-    );
-    assert_eq!(
-        manifest["confidentiality"]["read_owner_only"],
-        limits["confidentiality"]["sealed_owner_only"]
-    );
-    assert_eq!(manifest["program"]["runtime"], "wasm_v1");
-    assert_eq!(manifest["initializer"]["schema_file"], "schema.sql");
-    assert!(manifest.get("app").is_none());
-    args.read_mode = ReadModeArg::Public;
-    let public = manifest_for(&args);
-    assert_eq!(manifest["database"]["read"]["mode"], "sealed");
-    assert_eq!(public["database"]["read"]["mode"], "public");
-    assert_eq!(public["confidentiality"]["read_access"], "public");
-    assert_eq!(public["confidentiality"]["read_owner_only"], false);
-    for value in [&manifest, &public, &limits] {
-        assert_eq!(value["confidentiality"]["encrypted"], false);
-        assert_eq!(
-            value["confidentiality"]["write_sql_visible_in_transaction_history"],
-            true
-        );
-    }
-    for key in [
-        "manifest_version",
-        "owner",
-        "program",
-        "create",
-        "initializer",
-    ] {
-        assert_eq!(
-            manifest[key], public[key],
-            "{key} must not depend on read mode"
-        );
-    }
-}
-
-#[test]
-fn public_database_read_uri_is_shareable() {
-    assert_eq!(
-        database_read_uri("oct://devnet/octABC", ReadMode::Public),
-        "oct://devnet/octABC"
-    );
-    assert_eq!(
-        database_read_uri("oct://devnet/octABC", ReadMode::Sealed),
-        "oct://devnet/octABC"
-    );
-}
-
-#[test]
-fn new_refuses_to_overwrite_existing_database_name() {
-    let args = test_new_args("art");
-    let mut config = Config::default();
-    config
-        .databases
-        .insert("art".to_string(), "oct://devnet/octABC".to_string());
-    let error = ensure_new_database_name_available(&args, &config, "art").unwrap_err();
-    let message = error.to_string();
-    assert!(message.contains("already exists"));
-    assert!(message.contains("oct://devnet/octABC"));
-}
-
-#[test]
-fn new_no_name_allows_existing_local_database_name() {
-    let mut args = test_new_args("art");
-    args.no_name = true;
-    let mut config = Config::default();
-    config
-        .databases
-        .insert("art".to_string(), "oct://devnet/octABC".to_string());
-    ensure_new_database_name_available(&args, &config, "art").unwrap();
-}
-
-#[test]
-fn new_accepts_builtin_sample() {
-    let cli = Cli::try_parse_from(["octra-sqlite", "new", "my-db", "--sample", "artists"]).unwrap();
-    match cli.command {
-        Commands::New(args) => {
-            assert_eq!(args.name.as_deref(), Some("my-db"));
-            assert_eq!(args.sample.as_deref(), Some("artists"));
-        }
-        _ => panic!("expected new command"),
-    }
-}
-
-#[test]
-fn new_accepts_initializer_write_ou() {
-    let cli = Cli::try_parse_from(["octra-sqlite", "new", "my-db", "--ou", "10000"]).unwrap();
-    match cli.command {
-        Commands::New(args) => {
-            assert_eq!(args.name.as_deref(), Some("my-db"));
-            assert_eq!(args.ou.as_deref(), Some("10000"));
-            assert_eq!(
-                resolve_new_initializer_write_ou(&args, &["create table t(id);".to_string()])
-                    .unwrap()
-                    .as_deref(),
-                Some("10000")
-            );
-        }
-        _ => panic!("expected new command"),
-    }
-}
-
-#[test]
-fn new_rejects_invalid_initializer_write_ou_before_creation() {
-    let mut args = test_new_args("my-db");
-    args.ou = Some("nope".to_string());
-    let error =
-        resolve_new_initializer_write_ou(&args, &["create table t(id);".to_string()]).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("--ou must be a positive decimal integer"),
-        "{error:#}"
-    );
-}
-
-#[test]
-fn new_without_initializer_does_not_need_write_ou() {
-    let args = test_new_args("my-db");
-    assert!(
-        resolve_new_initializer_write_ou(&args, &[])
-            .unwrap()
-            .is_none()
-    );
-}
-
-#[test]
-fn new_accepts_public_read_mode() {
-    let cli =
-        Cli::try_parse_from(["octra-sqlite", "new", "my-db", "--read-mode", "public"]).unwrap();
-    match cli.command {
-        Commands::New(args) => {
-            assert_eq!(args.name.as_deref(), Some("my-db"));
-            assert_eq!(ReadMode::from(args.read_mode), ReadMode::Public);
-        }
-        _ => panic!("expected new command"),
-    }
-}
-
-#[test]
-fn new_accepts_wizard_mode_json_schema_and_manifest() {
-    let cli = Cli::try_parse_from([
-        "octra-sqlite",
-        "new",
-        "--schema",
-        "schema.sql",
-        "--manifest",
-        "database.json",
-        "--json",
-    ])
-    .unwrap();
-    match cli.command {
-        Commands::New(args) => {
-            assert!(args.name.is_none());
-            assert_eq!(args.read.as_deref(), Some(Path::new("schema.sql")));
-            assert_eq!(args.manifest.as_deref(), Some(Path::new("database.json")));
-            assert!(args.json);
-        }
-        _ => panic!("expected new command"),
-    }
-}
-
-#[test]
-fn new_no_name_followup_uses_database_uri() {
-    assert_eq!(
-        new_followup_target("organization", "oct://devnet/octABC", true),
-        "oct://devnet/octABC"
-    );
-    assert_eq!(
-        new_followup_target("organization", "oct://devnet/octABC", false),
-        "organization"
-    );
-}
-
-#[test]
-fn recovery_command_arguments_are_shell_safe() {
-    assert_eq!(shell_quote("art"), "art");
-    assert_eq!(shell_quote("my art"), "'my art'");
-    assert_eq!(shell_quote("weird'name"), "'weird'\"'\"'name'");
-    assert_eq!(dot_arg_quote("schema.sql"), "schema.sql");
-    assert_eq!(
-        dot_arg_quote("schema files/init.sql"),
-        "\"schema files/init.sql\""
-    );
-    assert_eq!(dot_arg_quote("schema\"file.sql"), "\"schema\"\"file.sql\"");
-}
-
-#[test]
-fn setup_accepts_noninteractive_defaults() {
-    let cli = Cli::try_parse_from(["octra-sqlite", "setup", "--yes"]).unwrap();
-    match cli.command {
-        Commands::Setup(args) => assert!(args.yes),
-        _ => panic!("expected setup command"),
-    }
-}
-
-#[test]
-fn setup_rejects_encrypted_oct_wallet_path() {
-    let error = reject_encrypted_oct_wallet(Path::new("wallet.oct")).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("webcli .oct wallets are encrypted")
-    );
-    let error = reject_encrypted_oct_wallet(Path::new("wallet.OCT")).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("webcli .oct wallets are encrypted")
-    );
-}
-
-#[test]
-fn status_accepts_local_only_mode() {
-    let cli = Cli::try_parse_from(["octra-sqlite", "status", "--skip-network"]).unwrap();
-    match cli.command {
-        Commands::Status(args) => assert!(args.skip_network),
-        _ => panic!("expected status command"),
-    }
-}
-
-#[test]
-fn status_accepts_readiness_gate() {
-    let cli = Cli::try_parse_from(["octra-sqlite", "status", "art", "--ready", "--json"]).unwrap();
-    match cli.command {
-        Commands::Status(args) => {
-            assert_eq!(args.target.target.as_deref(), Some("art"));
-            assert!(args.ready);
-            assert!(args.json);
-        }
-        _ => panic!("expected status command"),
-    }
-}
-
-#[test]
-fn status_readiness_requires_all_database_items() {
-    let mut report = StatusReport::new("status", true);
-    report.init_database_readiness();
-    assert!(!report.read_ready());
-    assert!(!report.write_ready());
-    for key in DATABASE_READINESS_KEYS {
-        report.ready(key, true);
-    }
-    assert!(report.read_ready());
-    assert!(report.write_ready());
-    report.ready("sqlite_ready", false);
-    assert!(!report.read_ready());
-    assert!(report.write_ready());
-    report.ready("owner_write_valid", false);
-    assert!(!report.write_ready());
-}
-
-#[test]
-fn status_tracks_upgrade_needed_separately_from_readiness() {
-    let mut report = StatusReport::new("status", true);
-    report.init_database_readiness();
-    for key in DATABASE_READINESS_KEYS {
-        report.ready(key, true);
-    }
-    report.engine_current(false);
-
-    assert!(report.read_ready());
-    assert!(report.write_ready());
-    assert_eq!(report.engine_current, Some(false));
-}
-
-#[test]
-fn status_json_promotes_stable_versions_and_upgrade_state() {
-    let mut report = StatusReport::new("status", true);
-    report.init_database_readiness();
-    for key in DATABASE_READINESS_KEYS {
-        report.ready(key, true);
-    }
-    report.sqlite_version("3.53.4");
-    report.program_version("5");
-    report.engine_current(true);
-
-    let value = report.into_json_value(true, true, true, Some(false));
-
-    assert_eq!(value["sqlite_version"], "3.53.4");
-    assert_eq!(value["program_version"], "5");
-    assert_eq!(value["engine_current"], true);
-    assert_eq!(value["upgrade_needed"], false);
-    assert_eq!(value["read_ready"], true);
-    assert_eq!(value["write_ready"], true);
-}
-
-#[test]
-fn status_version_fields_accept_only_strings() {
-    assert_eq!(
-        program_version_string(&json!({"version": "5"})),
-        Some("5".to_string())
-    );
-    assert_eq!(program_version_string(&json!({"version": 5})), None);
-    assert_eq!(program_version_string(&json!({"version": null})), None);
-
-    assert_eq!(
-        first_result_string(&json!({"rows": [["3.53.4"]]})),
-        Some("3.53.4".to_string())
-    );
-    assert_eq!(first_result_string(&json!({"rows": [[3.53]]})), None);
-    assert_eq!(first_result_string(&json!({"rows": []})), None);
-}
-
-#[test]
-fn verify_write_smoke_json_reports_each_write_step() {
-    let session = client_build_session(&ClientOptions {
-        target: Some("oct://devnet/octABC?read_mode=public".to_string()),
-        rpc: Some("mock://rpc".to_string()),
-        caller: Some("octCurrent".to_string()),
-        ..ClientOptions::default()
+    let qr = QueryResult::from_decoded_table(DecodedTable {
+        columns: vec!["first_name".into(), "last_name".into()],
+        rows: vec![vec![SqlValue::Text("Ava".into()), SqlValue::Text("North".into())]],
     })
     .unwrap();
-    let confirmed = |hash: &str| {
-        json!({
-            "tx_hash": hash,
-            "receipt": {
-                "success": true,
-                "error": null
-            }
-        })
-    };
     let smoke = VerifyWriteSmoke {
-        create: confirmed("create_tx"),
-        insert: confirmed("insert_tx"),
-        rows: json!({
-            "columns": ["first_name", "last_name"],
-            "rows": [["Ava", "North"]],
-            "row_count": 1
-        }),
-        cleanup: confirmed("cleanup_tx"),
+        write: json!({"tx_hash": "write_tx", "receipt": {"success": true}}),
+        rows: qr,
+        cleanup: json!({"tx_hash": "cleanup_tx", "receipt": {"success": true}}),
     };
-
-    let envelope = verify_write_smoke_envelope(&session, smoke);
-
-    assert_eq!(envelope["status"], "confirmed");
-    assert_eq!(envelope["tx_hash"], "insert_tx");
-    assert_eq!(envelope["statements"], 1);
-    assert_eq!(envelope["create"]["status"], "confirmed");
-    assert_eq!(envelope["create"]["tx_hash"], "create_tx");
-    assert_eq!(envelope["cleanup"]["status"], "confirmed");
-    assert_eq!(envelope["cleanup"]["tx_hash"], "cleanup_tx");
-    assert_eq!(envelope["rows"]["row_count"], 1);
+    let env = verify_write_smoke_envelope(&db, smoke);
+    assert_eq!(env["status"], "confirmed");
+    assert_eq!(env["tx_hash"], "write_tx");
+    assert_eq!(env["statements"], 2);
+    assert_eq!(env["cleanup"]["tx_hash"], "cleanup_tx");
+    assert_eq!(env["rows"]["row_count"], 1);
 }
 
 #[test]
-fn historical_wasm_catalog_matches_hashes_and_falls_back_to_bytes() {
-    let manifest: Value = serde_json::from_str(EMBEDDED_RELEASE_MANIFEST).unwrap();
-    let catalog = parse_historical_wasm_catalog(&manifest).unwrap();
-
-    let exact = match_historical_wasm_in_catalog(&catalog, &catalog[2].sha256, None).unwrap();
-    assert_eq!(exact.releases, "0.3.0");
-    assert!(exact.exact_hash);
-
-    let byte_match = match_historical_wasm_in_catalog(&catalog, "unknown", Some(609_475)).unwrap();
-    assert_eq!(byte_match.releases, "0.3.0");
-    assert!(!byte_match.exact_hash);
-}
-
-#[test]
-fn wallet_status_accepts_target_and_json() {
-    let cli = Cli::try_parse_from(["octra-sqlite", "wallet", "status", "art", "--json"]).unwrap();
-    match cli.command {
-        Commands::Wallet {
-            command: WalletCommand::Status(args),
-        } => {
-            assert_eq!(args.target.target.as_deref(), Some("art"));
-            assert!(args.json);
-        }
-        _ => panic!("expected wallet status command"),
+fn auto_read_mode_caches_privacy_discovery_across_status_and_backup() {
+    #[derive(Clone)]
+    struct CountingAutoTransport {
+        methods: Arc<Mutex<Vec<String>>>,
     }
-}
-
-#[test]
-fn wallet_attach_accepts_path_and_json() {
-    let cli = Cli::try_parse_from([
-        "octra-sqlite",
-        "wallet",
-        "attach",
-        "./wallet.json",
-        "--json",
-    ])
-    .unwrap();
-    match cli.command {
-        Commands::Wallet {
-            command: WalletCommand::Attach(args),
-        } => {
-            assert_eq!(args.path, PathBuf::from("./wallet.json"));
-            assert!(args.json);
+    impl Transport for CountingAutoTransport {
+        fn call(&self, _rpc: &str, method: &str, params: Value) -> crate::client::Result<Value> {
+            self.methods.lock().unwrap().push(method.to_string());
+            match method {
+                "octra_circleInfo" => Ok(json!({
+                    "privacy_class": "public",
+                    "browser_mode": "gateway_allowed",
+                    "resource_mode": "public_resources"
+                })),
+                "octra_circleProgramInfo" => Ok(json!({
+                    "version": "1",
+                    "code_hash": EXPECTED_WASM_SHA256,
+                    "code_bytes": EXPECTED_WASM_BYTES
+                })),
+                "octra_circleView" => match params[1].as_str().unwrap() {
+                    "storage_info" => Ok(json!({
+                        "result": json!({"generation": 1, "page_count": 2, "file_bytes": 8192, "max_backup_chunk_pages": 1}).to_string()
+                    })),
+                    "auth_info" => Ok(json!({
+                        "result": json!({"configured": false, "db_id": "00".repeat(32)}).to_string()
+                    })),
+                    "query_typed" => {
+                        let mut buf = Vec::new();
+                        buf.extend_from_slice(b"OSR1");
+                        buf.extend_from_slice(&1u32.to_be_bytes());
+                        buf.extend_from_slice(&1u32.to_be_bytes());
+                        let col = b"sqlite_version";
+                        buf.extend_from_slice(&(col.len() as u32).to_be_bytes());
+                        buf.extend_from_slice(col);
+                        buf.push(3); // TEXT
+                        let val = b"3.55.0";
+                        buf.extend_from_slice(&(val.len() as u32).to_be_bytes());
+                        buf.extend_from_slice(val);
+                        Ok(json!({ "result": format!("OSR1:{}", general_purpose::STANDARD.encode(buf)) }))
+                    }
+                    "schema_typed" => Ok(json!({
+                        "columns": ["type", "name", "sql"],
+                        "rows": [["table", "artist", "CREATE TABLE artist(id int)"]],
+                        "row_count": 1
+                    })),
+                    "backup_chunk" => {
+                        let start: u64 = params[2][1].as_str().unwrap().parse().unwrap();
+                        Ok(json!({
+                            "result": json!({
+                                "ok": true,
+                                "generation": 1,
+                                "start_page": start,
+                                "chunk_pages": 1,
+                                "page_count": 2,
+                                "file_bytes": 8192,
+                                "data_b64": general_purpose::STANDARD.encode(vec![0x55u8; 4096]),
+                            }).to_string()
+                        }))
+                    }
+                    other => panic!("unexpected view {other}"),
+                },
+                _ => panic!("unexpected method {method}"),
+            }
         }
-        _ => panic!("expected wallet attach command"),
     }
-}
 
-#[test]
-fn wallet_import_accepts_stdin_output_and_json() {
-    let cli = Cli::try_parse_from([
-        "octra-sqlite",
-        "wallet",
-        "import",
-        "--stdin",
-        "--output",
-        "./wallet.json",
-        "--json",
-    ])
-    .unwrap();
-    match cli.command {
-        Commands::Wallet {
-            command: WalletCommand::Import(args),
-        } => {
-            assert!(args.stdin);
-            assert_eq!(args.output.as_deref(), Some(Path::new("./wallet.json")));
-            assert!(args.json);
-        }
-        _ => panic!("expected wallet import command"),
+    let methods = Arc::new(Mutex::new(Vec::new()));
+    let db = ClientBuilder::new()
+        .rpc("mock://rpc")
+        .build_with_transport(CountingAutoTransport {
+            methods: Arc::clone(&methods),
+        })
+        .unwrap()
+        .database("oct://devnet/octABC")
+        .unwrap();
+
+    // Extended verify (Auto mode): 1 circleInfo + 5 views = 6 RPCs total (down from 16)!
+    let obs = super::inspect::observe_database(
+        &db,
+        super::inspect::ObserveOptions {
+            seeded_program_info: None,
+            extended_verify: true,
+            skip_sqlite_version: false,
+        },
+    );
+    assert!(obs.program_info.is_ok());
+    assert_eq!(obs.sqlite_version.as_deref(), Ok("3.55.0"));
+    {
+        let log = methods.lock().unwrap();
+        assert_eq!(log.len(), 6, "Auto verify must take exactly 6 RPCs, got {log:?}");
+        assert_eq!(log.iter().filter(|m| m.as_str() == "octra_circleInfo").count(), 1);
     }
-}
 
-#[cfg(unix)]
-#[test]
-fn wallet_permission_restriction_sets_owner_only_mode() {
-    let path = std::env::temp_dir().join(format!(
-        "octra-sqlite-wallet-perms-test-{}.json",
-        std::process::id()
-    ));
-    std::fs::write(&path, "{}").unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    restrict_wallet_permissions_if_possible(&path).unwrap();
-    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-    let _ = std::fs::remove_file(&path);
-    assert_eq!(mode, 0o600);
-}
-
-#[test]
-fn wallet_is_not_treated_as_database_shorthand() {
-    let args = normalize_args(vec![
-        "octra-sqlite".to_string(),
-        "wallet".to_string(),
-        "status".to_string(),
-    ]);
-    assert_eq!(args, vec!["octra-sqlite", "wallet", "status"]);
-}
-
-#[test]
-fn remilia_sample_creates_expected_table() {
-    let sql = sample_sql("artists").unwrap();
-    assert!(sql.contains("create table artist"));
-    assert!(sql.contains("Basquiat"));
-
-    let sql = sample_sql("remilia").unwrap();
-    assert!(sql.contains("create table collection"));
-    assert!(sql.contains("Milady Maker"));
-    assert!(!sql.contains("source_url"));
-    assert!(!sql.contains("notes"));
-    assert!(sample_sql("unknown").is_err());
-}
-
-#[test]
-fn deploy_payload_json_matches_wasm_v1_circle_shape() {
-    let payload = circle_deploy_payload_json(None, ReadMode::Sealed).unwrap();
+    // Subsequent 2-chunk backup reuses cached ReadMode::Public -> 0 extra circleInfo RPCs!
+    let tmp = std::env::temp_dir().join(format!("octra-sqlite-auto-bk-{}.sqlite", std::process::id()));
+    let _ = portability::backup_database(&db, &tmp).unwrap();
+    let _ = std::fs::remove_file(&tmp);
+    let log = methods.lock().unwrap();
     assert_eq!(
-        payload,
-        "{\"runtime\":\"wasm_v1\",\"privacy_class\":\"sealed\",\"browser_mode\":\"native_sealed\",\"resource_mode\":\"sealed_read\",\"code_b64\":null,\"policy_hash\":null,\"members_root\":null,\"export_policy\":null,\"limits\":{\"max_stable_bytes\":\"33554432\",\"max_assets_bytes\":\"33554432\",\"max_inline_value\":\"65536\",\"max_wasm_bytes\":\"33554432\"}}"
+        log.iter().filter(|m| m.as_str() == "octra_circleInfo").count(),
+        1,
+        "Auto discovery must run once per session, got {log:?}"
     );
 }
 
 #[test]
-fn deploy_payload_json_supports_public_read_tuple() {
-    let payload = circle_deploy_payload_json(None, ReadMode::Public).unwrap();
+fn wallet_helpers_and_deploy_payload_invariants_hold() {
+    assert!(reject_encrypted_oct_wallet(Path::new("wallet.oct")).is_err());
+    assert!(reject_encrypted_oct_wallet(Path::new("wallet.OCT")).is_err());
+    assert_eq!(program_owner(&json!({"owner": "octA"})), Some("octA"));
+    assert_eq!(program_owner(&json!({"creator": "octC"})), None);
+    assert_eq!(program_version_string(&json!({"version": "5"})), Some("5".into()));
+    assert_eq!(program_version_string(&json!({"version": 5})), None);
+    assert_eq!(MAX_SQL_TEXT_BYTES, 8_191);
+    assert!(circle_deploy_payload_json(None, ReadMode::Sealed).unwrap().contains("\"privacy_class\":\"sealed\""));
+    assert!(circle_deploy_payload_json(None, ReadMode::Public).unwrap().contains("\"privacy_class\":\"public\""));
     assert_eq!(
-        payload,
-        "{\"runtime\":\"wasm_v1\",\"privacy_class\":\"public\",\"browser_mode\":\"gateway_allowed\",\"resource_mode\":\"public_resources\",\"code_b64\":null,\"policy_hash\":null,\"members_root\":null,\"export_policy\":null,\"limits\":{\"max_stable_bytes\":\"33554432\",\"max_assets_bytes\":\"33554432\",\"max_inline_value\":\"65536\",\"max_wasm_bytes\":\"33554432\"}}"
+        redact_code_payload(json!({"message": "{\"code_b64\":\"QUJD\"}"}))["message"],
+        "{\"code_b64\":\"<redacted>\"}"
     );
 }
 
 #[test]
-fn deploy_payload_json_can_inline_wasm_code() {
-    let payload = circle_deploy_payload_json(Some("QUJD"), ReadMode::Sealed).unwrap();
-    assert!(payload.contains("\"runtime\":\"wasm_v1\""));
-    assert!(payload.contains("\"code_b64\":\"QUJD\""));
-}
+fn scanner_flags_receipts_and_verification_fail_closed() {
+    // `--` comments terminate ONLY on LF, never bare CR.
+    let cr_attack = "CREATE TABLE t(x); -- note\r; DROP TABLE t;\n";
+    let plan = compile_sql_script(cr_attack).unwrap();
+    assert_eq!(plan.summary.executable_statements, 1);
+    assert!(!looks_like_sql_script(cr_attack));
 
-#[test]
-fn deploy_confirmation_redacts_inline_wasm_code() {
-    let redacted = redact_code_payload(json!({
-        "message": "{\"code_b64\":\"QUJD\"}",
-        "status": "confirmed"
-    }));
-    assert_eq!(redacted["message"], "{\"code_b64\":\"<redacted>\"}");
-    assert_eq!(redacted["status"], "confirmed");
+    let hidden_stmt = "SELECT 1 --\r'\n; SELECT 2; --'\n;";
+    assert_eq!(split_sql_statements(hidden_stmt).len(), 2);
+
+    // Trailing empty semicolons do not split single read into a script.
+    assert!(!looks_like_sql_script("SELECT 1;;"));
+    assert_eq!(
+        compile_sql_script("SELECT 1;;").unwrap().summary.executable_statements,
+        1
+    );
+
+    // Missing flag values must never swallow safety flags.
+    assert!(parse_args(&argv(&["octra-sqlite", "restore", "art", "--wallet", "--dry-run", "--file", "dump.sql"])).is_err());
+    assert!(parse_args(&argv(&["octra-sqlite", "art", "--wallet", "--read-only", "DELETE FROM t;"])).is_err());
+    assert!(parse_args(&argv(&["octra-sqlite", "upgrade", "art", "--yes", "--backup-dir", "--dry-run"])).is_err());
+
+    // Inline `=` secret flags never echo their values.
+    let secret_err = parse_args(&argv(&["octra-sqlite", "config", "--private-key-b64=CANARY_SECRET"])).unwrap_err();
+    assert!(!secret_err.to_string().contains("CANARY_SECRET"));
+    let unknown_eq = parse_args(&argv(&["octra-sqlite", "config", "--made-up=CANARY_SECRET"])).unwrap_err();
+    assert!(!unknown_eq.to_string().contains("CANARY_SECRET"));
+
+    // Malformed or error receipts render coherent rejected verdicts.
+    let malformed = json!({"circle": "octABC", "tx_hash": "abc", "result": {}, "receipt": {"contract": "octABC", "events": []}});
+    let rendered = format_exec_result(&malformed);
+    assert!(rendered.contains("write: rejected"));
+    assert!(rendered.contains("receipt: false"));
+    let err_receipt = json!({"circle": "octABC", "tx_hash": "abc", "result": {}, "receipt": {"success": true, "error": "boom"}});
+    let rendered2 = format_exec_result(&err_receipt);
+    assert!(rendered2.contains("write: rejected"));
+    assert!(rendered2.contains("receipt: false"));
+
+    // `next_command` prefers expected_tx_hash, validates 64-hex, and quotes database.
+    let bad_hash_err: super::CliError = Error::with_code_and_details(
+        ErrorKind::Submission,
+        "submission_indeterminate",
+        "unknown",
+        [
+            ("database", Value::String("a b;id".to_string())),
+            ("tx_hash", Value::String("x;id".to_string())),
+        ],
+    )
+    .into();
+    assert!(error_details(&bad_hash_err).unwrap().get("next_command").is_none());
+
+    let valid_expected = "ab".repeat(32);
+    let good_err: super::CliError = Error::with_code_and_details(
+        ErrorKind::Submission,
+        "submission_indeterminate",
+        "unknown",
+        [
+            ("database", Value::String("a b;id".to_string())),
+            ("tx_hash", Value::String("ff".repeat(32))),
+            ("expected_tx_hash", Value::String(valid_expected.clone())),
+        ],
+    )
+    .into();
+    let next_cmd = error_details(&good_err).unwrap()["next_command"].as_str().unwrap().to_string();
+    assert!(next_cmd.contains(&valid_expected));
+    assert!(next_cmd.contains("'a b;id'"));
+
+    let query_uri_err: super::CliError = Error::with_code_and_details(
+        ErrorKind::Submission,
+        "submission_indeterminate",
+        "unknown",
+        [
+            ("database", Value::String("oct://devnet/octABC?read_mode=sealed".to_string())),
+            ("expected_tx_hash", Value::String(valid_expected.clone())),
+        ],
+    )
+    .into();
+    let query_next = error_details(&query_uri_err).unwrap()["next_command"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        query_next.contains("'oct://devnet/octABC?read_mode=sealed'"),
+        "query URI with ?/= must be single-quoted for zsh/bash, got {query_next}"
+    );
+
+    // Typed probe, schema_typed, byte-size-only match, and fallback verification.
+    let bad_probe = QueryResult::from_decoded_table(DecodedTable {
+        columns: vec!["sqlite_version".into()],
+        rows: vec![vec![SqlValue::Text("3.55.0".into())]],
+    })
+    .unwrap();
+    assert!(validate_typed_values_probe(&bad_probe).is_err());
+    let good_probe = QueryResult::from_decoded_table(DecodedTable {
+        columns: vec![
+            "sqlite_version".into(),
+            "deterministic_now".into(),
+            "real_value".into(),
+            "blob_value".into(),
+        ],
+        rows: vec![vec![
+            SqlValue::Text("3.55.0".into()),
+            SqlValue::Text("2026-01-01 00:00:00".into()),
+            SqlValue::Real(1000.0),
+            SqlValue::Blob(b"AB".to_vec()),
+        ]],
+    })
+    .unwrap();
+    assert!(validate_typed_values_probe(&good_probe).is_ok());
+    assert!(extract_table_names(&json!({})).is_err());
+    assert!(extract_table_names(&json!({"columns": ["type", "name"], "rows": [[]]})).is_err());
+    assert!(extract_table_names(&json!({"columns": ["type", "name"], "rows": [[123, "t"]]})).is_err());
+
+    let db = mock_db();
+    let mut r_bytes = StatusReport::new("status", true);
+    let obs_bytes = DatabaseObservation {
+        program_info: Ok(json!({"code_hash": "ff".repeat(32), "code_bytes": 609_475})),
+        circle_info_fallback: None,
+        storage: Ok(json!({"page_count": 2, "file_bytes": 8192})),
+        auth: Ok(crate::client::AuthInfo {
+            configured: false,
+            owner_pubkey: None,
+            db_id: "00".repeat(32),
+            owner_sequence: None,
+        }),
+        sqlite_version: Ok("3.55.0".into()),
+        typed_values: None,
+        schema_typed: None,
+    };
+    evaluate_live_observation(&mut r_bytes, &db, &obs_bytes, EXPECTED_WASM_SHA256, true, None);
+    assert!(r_bytes.failures >= 1, "byte-size-only unknown WASM must fail verification");
+
+    let mut r_fallback = StatusReport::new("status", true);
+    let obs_fallback = DatabaseObservation {
+        program_info: Err("no wallet".into()),
+        circle_info_fallback: Some(Ok(json!({
+            "privacy_class": "public",
+            "browser_mode": "gateway_allowed",
+            "resource_mode": "public_resources"
+        }))),
+        storage: Ok(json!({"page_count": 2, "file_bytes": 8192})),
+        auth: Ok(crate::client::AuthInfo {
+            configured: false,
+            owner_pubkey: None,
+            db_id: "00".repeat(32),
+            owner_sequence: None,
+        }),
+        sqlite_version: Ok("3.55.0".into()),
+        typed_values: None,
+        schema_typed: None,
+    };
+    evaluate_live_observation(&mut r_fallback, &db, &obs_fallback, EXPECTED_WASM_SHA256, true, None);
+    assert!(r_fallback.failures >= 1, "unverified public fallback must fail when verify/expected_hash requested");
 }

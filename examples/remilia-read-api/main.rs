@@ -1,4 +1,6 @@
-use octra_sqlite::{Client, Database, QueryResult, Value};
+#![forbid(unsafe_code)]
+
+use octra_sqlite::{Client, Database, QueryResult, Value, sql};
 use serde_json::{Map, json};
 use std::{
     env,
@@ -77,7 +79,7 @@ fn handle_connection(
         &json!({
             "database": database_name,
             "collection": slug,
-            "row_count": result.row_count,
+            "row_count": result.len(),
             "rows": rows_as_objects(&result),
         }),
     )
@@ -87,7 +89,7 @@ fn query_collection(database: &Database, slug: &str) -> AppResult<QueryResult> {
     let sql = format!(
         "select name, opensea_slug, chain, relationship, launched_month, date_precision \
          from collection where opensea_slug = {} limit 1;",
-        sql_quote(slug)
+        sql::text_literal(slug)?
     );
     Ok(database.query(&sql)?)
 }
@@ -104,20 +106,15 @@ fn collection_slug(path: &str) -> Option<String> {
 
 fn rows_as_objects(result: &QueryResult) -> Vec<Value> {
     result
-        .rows
-        .iter()
+        .rows()
         .map(|row| {
             let mut object = Map::new();
-            for (column, value) in result.columns.iter().zip(row) {
-                object.insert(column.clone(), value.clone());
+            for (column, value) in row.columns().iter().zip(row.values()) {
+                object.insert(column.clone(), value.to_json_value());
             }
             Value::Object(object)
         })
         .collect()
-}
-
-fn sql_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
 }
 
 fn write_json(stream: &mut TcpStream, status: &str, value: &Value) -> AppResult<()> {

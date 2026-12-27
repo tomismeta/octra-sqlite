@@ -53,31 +53,35 @@ The current bundled Circle WASM artifact is:
 
 ```text
 compiler Homebrew clang version 22.1.8
-sqlite_sha256 bdff0606a02956191b3b13452120a2e94c33c479a29681e16269cf8e78c9271f
-sqlite3_c_upstream_sha3_256 e2b869d3003b33c942b7dd7063604fbc53553e1b66609570df39b9b7b558ee81
-code_bytes 633864
-code_hash 69b9a16e7d92084b7383cb8564d757784f249a24ca54ce49bb01a158a3a3fa2d
+wasm_opt wasm-opt version 134 (version_134.a) -Oz --converge --low-memory-unused --zero-filled-memory --strip-producers --merge-similar-functions
+crypto libsodium 1.0.23-RELEASE Ref10 detached Ed25519 (fe_25_5)
+sqlite_version 3.55.0
+sqlite_sha256 f069740dddc13f3fe8d07e8f3a9f37032b5c575e5df9a1b92ee1e979463d90eb
+sqlite3_c_upstream_sha3_256 0ec0baba5c3f7d2a1b50193495f90d4336bf218d7d10ee29af0c7dedf16d3156
+amalgamation_zip_sha3_256 d1ae05ff834bde94ce8d795034d3727ea12fae09711b96703539ba580b824214
+code_bytes 542326
+base64_bytes 723104
+scalar_load_work 11569664
+code_hash fa119457948f830149ae9085903d0c2c8f181074c30cead1a8e634fbf4e87c7a
 artifact circle/wasm/octra_sqlite_circle.wasm
 ```
 
-The same values are recorded in `release/octra-sqlite-0.6.4.json` and checked by
-`octra-sqlite status`. This SQLite 3.54.1 release has local compatibility and
-isolated devnet upgrade/rollback proof. The official amalgamation archive
-SHA3-256 is `92281c86e2957f9b9305890f9ac04204caa7b677cc868dc326d942689df28e30`.
+The same values are recorded in `release/octra-sqlite-0.7.0.json` and checked by
+`octra-sqlite status`. `scripts/audit-wasm.sh` verifies both the exact
+import/export allowlist and upstream `circle_wasm_native` module `code_shape`
+caps (`types=55/10000`, `imports=8/256`, `functions=1472/10000`,
+`globals=1/1000`, `tables=1/1`, `memories=1/1`, `exports=5/256`,
+`elements=1/1000`, `data_segments=311/1000`, `arity=13/32`, `locals=53/4096`).
+Live devnet and mainnet proofs for `0.7.0` are recorded separately once
+completed.
 
-TweetNaCl is compiled separately at `-O3` without LTO, with its fixed
-field-multiplication loops fully unrolled. SQLite and the contract retain
-`-Oz`/LTO. This preserves signature arithmetic and the audited import surface
-while reducing OSW1 verification's native instruction cost.
-
-The current rebuild also sizes the verifier's `opened` buffer to
-`sizeof(signed_msg)`: TweetNaCl copies the full 64-byte signature plus message
-before verification, not merely the recovered message. This capacity fix
-preserves SQL limits and OSW1 framing. Maximum-length valid/invalid
-`exec`/`exec_trace` and oversized-input cases are covered locally; those
-behavior checks are not a substitute for a dedicated memory-safety canary.
-The corrected-capacity canary has no recorded runtime result and must not be
-reported as passed.
+OSW1 verification uses verbatim vendored **libsodium `1.0.23-RELEASE`** Ref10
+detached Ed25519 (`fe_25_5`) and SHA-512 sources (provenance in
+`circle/crypto/libsodium-1.0.23/PROVENANCE.json`), compiled under unified `-Oz`
+LTO alongside SQLite `3.55.0` and post-optimized with Binaryen
+`wasm-opt -Oz --converge`. Verification runs strictly detached in-place
+(`ED25519_COMPAT` undefined: canonical scalar/key checks plus small-order
+rejection) without copying the signature and message into recovery buffers.
 
 The JavaScript host and the original Wasmtime harness did not meter native
 fuel. Passing those paths alone is not proof that a write fits Octra's native
@@ -123,26 +127,42 @@ built native host. These are optional verification tools, not client/runtime
 dependencies. The script fails closed if the unused HFHE service is invoked.
 
 The measured native host was built from public LiteNode snapshot
-[`7f9be4489870645cfcc95439638cde40f5da9f50`](https://github.com/octra-labs/lite_node/tree/7f9be4489870645cfcc95439638cde40f5da9f50),
-using its locked Wasmi 0.40 dependency. On macOS, after extracting that snapshot:
+[`ce9cef504b`](https://github.com/octra-labs/lite_node/tree/ce9cef504b),
+covering both `standard` (`20,000,000` fuel) and `active_update`
+(`meter_guest_writes=true`, `154,000,000` fuel) profiles. On macOS, after
+extracting that snapshot:
 
 ```sh
-export LITENODE=/path/to/lite_node-7f9be4489870645cfcc95439638cde40f5da9f50
+export LITENODE=/path/to/lite_node-ce9cef504b
 native_target="$(mktemp -d)"
 cargo rustc --locked --release \
   --manifest-path "$LITENODE/lib/core/circle_wasm_native/Cargo.toml" \
   --target-dir "$native_target" --lib -- \
   --crate-type=cdylib -C link-arg=-Wl,-undefined,dynamic_lookup
-python3 scripts/check-native-fuel.py --native-library \
+python3 scripts/check-native-fuel.py --matrix --native-library \
   "$native_target"/release/deps/liboctra_circle_wasm_host-*.dylib
 ```
 
-Expected for the bundled artifact: `write_effort: 11873213`,
-`bad_signature_effort: 8773699`, and both rejection checks pass. The script
-records the artifact and native-library hashes. Re-run this check after every
-compiler or crypto change before updating release integrity constants.
-The build rejects non-Clang compilers and ignored/failed unroll directives;
-that alone is not a substitute for measured native execution.
+Measured for the bundled `0.7.0` SQLite `3.55.0` artifact (`fa119457…`,
+`542,326` bytes, `scalar_entry_work = 11,569,664`):
+
+- `write_effort_standard`: `2,528,724` WASM (`14,098,388` full consensus <= `20M`);
+  `write_effort_active_update`: `2,532,864` WASM (`14,102,528` full consensus)
+- `multi_statement_batch_20_rows` (`5,019` SQL bytes): `4,108,748` WASM (`15,678,412` full consensus <= `20M`)
+- `query_effort`: `865,149` WASM (`12,434,813` full consensus <= `20M`);
+  `query_typed_effort`: `863,202` WASM (`12,432,866` full consensus)
+- `bad_signature_effort`: `1,035,838` WASM (`12,605,502` full consensus);
+  `replay_effort`: `1,038,655` WASM (`12,608,319` full consensus)
+- `cte_limit_rejection` (10-level nested CTE bomb): `2,665,515` WASM (`14,235,179` full consensus <= `20M`, `too many CTEs`)
+- `backup_chunk` (`8` pages): `1,019,984` WASM (`12,589,648` full consensus, `43,847` bytes);
+  (`32` pages): `4,049,012` WASM (`15,618,676` full consensus <= `20M`, `174,920` bytes)
+- Sparse single-row `active_update` writes across DB size (full consensus):
+  `13,429,154` (`2` pages) -> `13,445,277` (`128` pages) -> `13,559,546`
+  (`1,024` pages) -> `13,951,279` (`4,096` pages) -> `14,457,837` (`8,069` pages / `33.05 MB`; all `<= 20M`).
+
+Re-run this check after every compiler or crypto change before updating release
+integrity constants. The build rejects non-Clang compilers and ignored/failed
+unroll directives; that alone is not a substitute for measured native execution.
 
 ## Optional Rebuild
 

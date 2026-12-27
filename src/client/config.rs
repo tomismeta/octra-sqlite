@@ -1,5 +1,5 @@
 use super::error::{Error, ErrorKind, Result};
-use crate::private_file::atomic_replace;
+use crate::private_file::{atomic_replace, read_bounded_string};
 use crate::protocol::target::{DatabaseTarget, ReadMode};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -8,9 +8,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const DEFAULT_CONFIG_JSON: &str = include_str!("../../config/defaults.json");
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 /// Local octra-sqlite configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     /// Active wallet JSON path.
     pub wallet: Option<String>,
@@ -34,17 +36,25 @@ pub struct Config {
     pub database_metadata: BTreeMap<String, DatabaseMetadata>,
 }
 
-/// Per-network RPC and explorer profile.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+/// Per-network RPC, explorer, and transaction signing profile.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct NetworkConfig {
     /// Octra RPC URL for this network.
     pub rpc: Option<String>,
     /// Explorer base URL for this network.
     pub explorer: Option<String>,
+    /// Expected Octra `chain_id` reported by `octra_runtimeVersion`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_id: Option<String>,
+    /// Expected Octra `tx_signing.domain` for opening transaction signatures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_domain: Option<String>,
 }
 
 /// Saved database metadata written by `octra-sqlite new`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct DatabaseMetadata {
     /// Canonical `oct://` database URI.
     pub uri: String,
@@ -140,19 +150,55 @@ impl Config {
         }
     }
 
+    /// Return the resolved signing pin `(chain_id, signing_domain)` for a network, when configured.
+    pub fn network_pin(&self, network: &str) -> Option<(String, String)> {
+        let profile = self.networks.get(network)?;
+        let chain_id = profile.chain_id.as_deref().filter(|v| !v.is_empty())?;
+        let domain = profile
+            .signing_domain
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .unwrap_or(chain_id);
+        Some((chain_id.to_string(), domain.to_string()))
+    }
+
     /// Find saved deployment metadata for a requested and resolved target.
     pub fn metadata_for_target(
         &self,
         requested: &str,
         target: &DatabaseTarget,
     ) -> Option<&DatabaseMetadata> {
-        self.database_metadata.get(requested).or_else(|| {
-            self.database_metadata.values().find(|metadata| {
-                metadata.uri == requested
-                    || metadata.uri == target.raw
-                    || (metadata.network == target.network && metadata.circle == target.circle)
+        self.database_metadata
+            .get(requested)
+            .filter(|m| m.network == target.network && m.circle == target.circle)
+            .or_else(|| {
+                self.database_metadata.values().find(|metadata| {
+                    metadata.network == target.network && metadata.circle == target.circle
+                })
             })
-        })
+    }
+}
+
+/// Locate the current user's home directory without external crates.
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                let drive = env::var_os("HOMEDRIVE")?;
+                let path = env::var_os("HOMEPATH")?;
+                let mut combined = PathBuf::from(drive);
+                combined.push(path);
+                Some(combined)
+            })
+    }
+    #[cfg(not(windows))]
+    {
+        env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
     }
 }
 
@@ -161,7 +207,7 @@ pub fn config_path() -> Result<PathBuf> {
     if let Ok(path) = env::var("OCTRA_SQLITE_CONFIG") {
         return Ok(PathBuf::from(path));
     }
-    let home = dirs::home_dir()
+    let home = home_dir()
         .ok_or_else(|| Error::with_kind(ErrorKind::Config, "could not locate home directory"))?;
     Ok(home.join(".octra").join("sqlite.json"))
 }
@@ -182,7 +228,7 @@ fn load_config_at(path: &Path) -> Result<Config> {
     })? {
         return Ok(defaults);
     }
-    let text = fs::read_to_string(path).map_err(|error| {
+    let text = read_bounded_string(path, MAX_CONFIG_BYTES, true).map_err(|error| {
         Error::with_kind(
             ErrorKind::Io,
             format!("reading {}: {error}", path.display()),
@@ -212,7 +258,7 @@ fn write_config_at(path: &Path, config: &Config) -> Result<()> {
     Ok(())
 }
 
-fn bundled_default_config() -> Result<Config> {
+pub(crate) fn bundled_default_config() -> Result<Config> {
     serde_json::from_str(DEFAULT_CONFIG_JSON).map_err(|error| {
         Error::with_kind(
             ErrorKind::Config,
@@ -224,7 +270,21 @@ fn bundled_default_config() -> Result<Config> {
 fn merge_config(mut defaults: Config, user: Config) -> Config {
     defaults.wallet = user.wallet.or(defaults.wallet);
     defaults.network = user.network.or(defaults.network);
-    defaults.networks.extend(user.networks);
+    for (name, override_profile) in user.networks {
+        let entry = defaults.networks.entry(name).or_default();
+        if override_profile.rpc.is_some() {
+            entry.rpc = override_profile.rpc;
+        }
+        if override_profile.explorer.is_some() {
+            entry.explorer = override_profile.explorer;
+        }
+        if override_profile.chain_id.is_some() {
+            entry.chain_id = override_profile.chain_id;
+        }
+        if override_profile.signing_domain.is_some() {
+            entry.signing_domain = override_profile.signing_domain;
+        }
+    }
     defaults.rpc = user
         .rpc
         .or_else(|| {
@@ -419,5 +479,39 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::Config);
         assert!(error.to_string().contains("parsing"));
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn merge_config_preserves_network_pins_when_user_overrides_rpc_only() {
+        let defaults = bundled_default_config().unwrap();
+        let user: Config = serde_json::from_str(
+            r#"{
+                "network": "mainnet",
+                "networks": {
+                    "mainnet": { "rpc": "https://mirror.example/rpc" }
+                }
+            }"#,
+        )
+        .unwrap();
+        let merged = merge_config(defaults, user);
+        assert_eq!(
+            merged.rpc_for_network("mainnet").as_deref(),
+            Some("https://mirror.example/rpc")
+        );
+        assert_eq!(
+            merged.explorer_for_network("mainnet").as_deref(),
+            Some("https://octrascan.io")
+        );
+        assert_eq!(
+            merged.network_pin("mainnet"),
+            Some(("octra-mainnet".to_string(), "octra-mainnet".to_string()))
+        );
+        assert_eq!(
+            merged.network_pin("devnet"),
+            Some((
+                "octra-devnet-9871-cluster".to_string(),
+                "octra-devnet-9871-cluster".to_string()
+            ))
+        );
     }
 }

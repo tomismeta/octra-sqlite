@@ -21,6 +21,8 @@ pub struct Error {
 pub enum ErrorKind {
     /// Authentication or owner-authorization failure.
     Authorization,
+    /// Invalid or rejected OU / execution fee budget.
+    Budget,
     /// Local configuration or option failure.
     Config,
     /// Invalid or inconsistent response data.
@@ -33,6 +35,10 @@ pub enum ErrorKind {
     Receipt,
     /// Octra RPC rejected or could not satisfy a request.
     Rpc,
+    /// SQL statement rejected locally or by SQLite inside the Circle.
+    Sql,
+    /// Transaction submission failure or missing/invalid submit response.
+    Submission,
     /// Receipt or readiness wait exceeded its deadline.
     Timeout,
     /// HTTP or custom transport failure.
@@ -57,6 +63,19 @@ impl Error {
             message: message.into(),
             details: None,
         }
+    }
+
+    /// Construct an RPC error with an optional machine-readable source code for custom transports.
+    pub fn rpc(code: Option<&str>, message: impl Into<String>) -> Self {
+        match code {
+            Some(code) if !code.is_empty() => Self::with_code(ErrorKind::Rpc, code, message),
+            _ => Self::with_kind(ErrorKind::Rpc, message),
+        }
+    }
+
+    /// Construct a not-found RPC error (`rpc_not_found`) for custom transports.
+    pub fn rpc_not_found(message: impl Into<String>) -> Self {
+        Self::with_code(ErrorKind::Rpc, "rpc_not_found", message)
     }
 
     pub(crate) fn with_code(
@@ -93,6 +112,13 @@ impl Error {
 
     pub(crate) fn with_context(mut self, context: impl AsRef<str>) -> Self {
         self.message = format!("{}; {}", self.message, context.as_ref());
+        self
+    }
+
+    pub(crate) fn with_detail(mut self, key: impl Into<String>, value: Value) -> Self {
+        self.details
+            .get_or_insert_with(BTreeMap::new)
+            .insert(key.into(), value);
         self
     }
 

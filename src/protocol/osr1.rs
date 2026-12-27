@@ -12,8 +12,140 @@ const MAX_DECODED_PAYLOAD_BYTES: usize = (MAX_ENCODED_PAYLOAD_BYTES / 4) * 3;
 const MAX_COLUMNS: usize = 128;
 const MAX_ROWS: usize = 512;
 
-/// Decode and validate a base64 OSR1 result into its JSON table envelope.
-pub fn decode_typed_result(encoded: &str) -> Result<Value> {
+/// Native SQLite cell value decoded from an OSR1 typed result.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SqlValue {
+    /// SQL `NULL`.
+    Null,
+    /// Signed 64-bit SQLite `INTEGER`.
+    Integer(i64),
+    /// Finite IEEE-754 SQLite `REAL`.
+    Real(f64),
+    /// Valid UTF-8 SQLite `TEXT`.
+    Text(String),
+    /// Raw SQLite `BLOB` bytes.
+    Blob(Vec<u8>),
+}
+
+impl SqlValue {
+    /// Return `true` when this value is SQL `NULL`.
+    pub fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
+    }
+
+    /// Return the underlying `i64` when this value is [`SqlValue::Integer`].
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::Integer(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// Return the underlying `f64` when this value is [`SqlValue::Real`].
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Real(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// Borrow the underlying UTF-8 string when this value is [`SqlValue::Text`].
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Text(value) => Some(value.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Borrow the underlying raw bytes when this value is [`SqlValue::Blob`].
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Blob(value) => Some(value.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Render this cell into the canonical CLI/JSON representation.
+    pub fn to_json_value(&self) -> Value {
+        match self {
+            Self::Null => Value::Null,
+            Self::Integer(value) => Value::Number((*value).into()),
+            Self::Real(value) => serde_json::Number::from_f64(*value)
+                .map(Value::Number)
+                .unwrap_or(Value::Null),
+            Self::Text(value) => Value::String(value.clone()),
+            Self::Blob(bytes) => json!({
+                "type": "blob",
+                "base64": general_purpose::STANDARD.encode(bytes),
+            }),
+        }
+    }
+
+    /// Decode a canonical JSON cell representation into a native [`SqlValue`].
+    pub fn from_json_value(value: &Value) -> Result<Self> {
+        match value {
+            Value::Null => Ok(Self::Null),
+            Value::Number(number) => {
+                if let Some(integer) = number.as_i64() {
+                    Ok(Self::Integer(integer))
+                } else if number.is_u64() {
+                    Err(Error::new(
+                        "typed result integer exceeds signed 64-bit SQLite INTEGER range",
+                    ))
+                } else if let Some(real) = number.as_f64() {
+                    if !real.is_finite() {
+                        return Err(Error::new("typed result REAL must be finite"));
+                    }
+                    Ok(Self::Real(real))
+                } else {
+                    Err(Error::new("typed result number is out of SQLite range"))
+                }
+            }
+            Value::String(text) => Ok(Self::Text(text.clone())),
+            Value::Object(object)
+                if object.get("type").and_then(Value::as_str) == Some("blob") =>
+            {
+                let encoded = object
+                    .get("base64")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| Error::new("typed result blob missing base64 field"))?;
+                let bytes = general_purpose::STANDARD.decode(encoded)?;
+                Ok(Self::Blob(bytes))
+            }
+            _ => Err(Error::new("unsupported JSON cell value in query result")),
+        }
+    }
+}
+
+/// Decoded OSR1 table with native [`SqlValue`] cells.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedTable {
+    /// Column names in query order.
+    pub columns: Vec<String>,
+    /// Rectangular rows of native SQLite values.
+    pub rows: Vec<Vec<SqlValue>>,
+}
+
+impl DecodedTable {
+    /// Convert this native table into the canonical JSON table envelope.
+    pub fn to_json_value(&self) -> Value {
+        let rows = self
+            .rows
+            .iter()
+            .map(|row| Value::Array(row.iter().map(SqlValue::to_json_value).collect()))
+            .collect::<Vec<_>>();
+        json!({
+            "ok": true,
+            "codec": "octra_sqlite_result_v1",
+            "columns": self.columns,
+            "rows": rows,
+            "row_count": self.rows.len(),
+        })
+    }
+}
+
+/// Decode and validate a base64 OSR1 result directly into native [`SqlValue`] cells.
+pub fn decode_typed_table(encoded: &str) -> Result<DecodedTable> {
     if encoded.len() > MAX_ENCODED_PAYLOAD_BYTES {
         return Err(Error::new("typed result exceeds maximum payload size"));
     }
@@ -60,18 +192,17 @@ pub fn decode_typed_result(encoded: &str) -> Result<Value> {
         for _ in 0..col_count {
             row.push(read_cell(&raw, &mut offset)?);
         }
-        rows.push(Value::Array(row));
+        rows.push(row);
     }
     if offset != raw.len() {
         return Err(Error::new("typed result has trailing bytes"));
     }
-    Ok(json!({
-        "ok": true,
-        "codec": "octra_sqlite_result_v1",
-        "columns": columns,
-        "rows": rows,
-        "row_count": row_count,
-    }))
+    Ok(DecodedTable { columns, rows })
+}
+
+/// Decode and validate a base64 OSR1 result into its canonical JSON table envelope.
+pub fn decode_typed_result(encoded: &str) -> Result<Value> {
+    Ok(decode_typed_table(encoded)?.to_json_value())
 }
 
 fn read_u32(raw: &[u8], offset: &mut usize) -> Result<u32> {
@@ -111,30 +242,28 @@ fn read_bytes<'a>(raw: &'a [u8], offset: &mut usize) -> Result<&'a [u8]> {
     Ok(bytes)
 }
 
-fn read_cell(raw: &[u8], offset: &mut usize) -> Result<Value> {
+fn read_cell(raw: &[u8], offset: &mut usize) -> Result<SqlValue> {
     if *offset >= raw.len() {
         return Err(Error::new("truncated cell"));
     }
     let tag = raw[*offset];
     *offset += 1;
     match tag {
-        0 => Ok(Value::Null),
-        1 => Ok(Value::Number((read_u64(raw, offset)? as i64).into())),
+        0 => Ok(SqlValue::Null),
+        1 => Ok(SqlValue::Integer(read_u64(raw, offset)? as i64)),
         2 => {
             let bits = read_u64(raw, offset)?;
             let value = f64::from_bits(bits);
-            serde_json::Number::from_f64(value)
-                .map(Value::Number)
-                .ok_or_else(|| Error::new("typed result REAL must be finite"))
+            if !value.is_finite() {
+                return Err(Error::new("typed result REAL must be finite"));
+            }
+            Ok(SqlValue::Real(value))
         }
-        3 => Ok(Value::String(
+        3 => Ok(SqlValue::Text(
             String::from_utf8(read_bytes(raw, offset)?.to_vec())
                 .map_err(|_| Error::new("typed result TEXT is not valid UTF-8"))?,
         )),
-        4 => Ok(json!({
-            "type": "blob",
-            "base64": general_purpose::STANDARD.encode(read_bytes(raw, offset)?),
-        })),
+        4 => Ok(SqlValue::Blob(read_bytes(raw, offset)?.to_vec())),
         _ => Err(Error::new(format!("unknown typed result cell tag {tag}"))),
     }
 }
@@ -148,6 +277,20 @@ mod tests {
         let vector: Value =
             serde_json::from_str(include_str!("../../tests/fixtures/osr1/basic.json")).unwrap();
         let encoded = vector["payload_b64"].as_str().unwrap();
+
+        let table = decode_typed_table(encoded).unwrap();
+        assert_eq!(table.columns, vec!["nil", "integer", "real", "text", "blob"]);
+        assert_eq!(
+            table.rows,
+            vec![vec![
+                SqlValue::Null,
+                SqlValue::Integer(-7),
+                SqlValue::Real(1000.0),
+                SqlValue::Text("Ada".to_string()),
+                SqlValue::Blob(b"AB".to_vec()),
+            ]]
+        );
+
         let decoded = decode_typed_result(encoded).unwrap();
         assert_eq!(decoded, vector["expected"]);
         assert_eq!(decoded["columns"][1], "integer");
@@ -156,6 +299,13 @@ mod tests {
         assert_eq!(decoded["rows"][0][2], 1000.0);
         assert_eq!(decoded["rows"][0][3], "Ada");
         assert_eq!(decoded["rows"][0][4]["base64"], "QUI=");
+
+        // Unsigned JSON integers above i64::MAX must fail closed rather than losing precision to REAL.
+        assert!(SqlValue::from_json_value(&json!(u64::MAX)).is_err());
+        assert_eq!(
+            SqlValue::from_json_value(&json!(i64::MAX)).unwrap(),
+            SqlValue::Integer(i64::MAX)
+        );
     }
 
     fn encode(raw: &[u8]) -> String {

@@ -1,5 +1,50 @@
 # Release Notes
 
+## 0.7.0
+
+Breaking SQLite 3.55.0, Octra mainnet (`octra-mainnet`), 6-verb minimal CLI,
+Rust API, and operator-hardening release. Historical release notes below retain
+their original proof scope.
+
+- Bundles SQLite `3.55.0` (`542,326` bytes, `scalar_load_work` `11,569,664`,
+  SHA-256 `fa119457948f830149ae9085903d0c2c8f181074c30cead1a8e634fbf4e87c7a`)
+  with verbatim libsodium `1.0.23` Ref10 detached Ed25519 verification
+  (`8.5x` faster verify; `14.10M` full-consensus write under `20M`), WASM
+  `bulk-memory` + direct VFS/allocator paths, enforces
+  `SQLITE_LIMIT_CTES = 128`, qualifies streamed `32`-page `backup_chunk`
+  transfers under Octra's `20M` view ceiling with halving fallback to `8` pages,
+  fixes `OSQLVFS4` `gc_replaced_pages` deletion of shrunk legacy `OSQLVFS1`
+  page keys, aligns NUL/length validation between C and Rust OSW1, and checks
+  upstream `code_shape` module limits in `scripts/audit-wasm.sh`.
+- Implements OCE1 opening transaction signing with fail-closed
+  `octra_runtimeVersion` pin verification, local `body_hash` submit checks,
+  `octra_recommendedFee` & `scalar_work` budgeting (`Ou`, `FeeQuote`,
+  artifact-derived deploy/update OU, explicit mainnet spend authorization,
+  mainnet two-step sealed provisioning), network-scoped write-budget env vars
+  (`OCTRA_SQLITE_<NETWORK>_WRITE_OU`), narrow `-32005` view-busy retries,
+  Circle owner vs OSW1 owner divergence checks, and
+  `octra_circleProgram`/`octra_circleProgramAuth` rollback WASM recovery with
+  immutable pre-upgrade guards.
+- Simplifies the CLI to **6 verbs + implicit SQL** (`[sql] [DATABASE] [SQL]`, `new`
+  with `--resume`, `restore` with `--dry-run`, `status` with
+  `--ready`/`--verify`/`--integrity`/`--write-smoke`/`--local`/`--limits`,
+  `receipt`, `upgrade` with `--rollback`, `config`) and **14 shell dot-commands**,
+  bumping CLI JSON envelopes to `octra-sqlite.cli.v2`, cutting redundant RPCs
+  via per-session `ReadMode::Auto` caching, removing `clap`/`rustyline`/`rpassword`/`anyhow`/`dirs`/`ed25519-dalek`/`sha2`
+  from runtime deps (`aws-lc-rs` crypto reuse + deflate-compressed embedded
+  WASM + stripped LTO release profile -> `~2.31 MiB` macOS arm64 binary, `40`
+  runtime crates), and preserving full hybrid PQ-TLS (`X25519MLKEM768`).
+- Enforces `#![forbid(unsafe_code)]`, replaces `ClientOptions` with non-`Clone`
+  `ClientBuilder` + zeroizing `SecretKey`, enforces `#[serde(deny_unknown_fields)]`
+  on config, adds native `SqlValue`/opaque `QueryResult`/borrowed `Row<'a>`/`FromSql<'a>`
+  + `sql::text_literal`, single-use consuming `PreparedWrite`/`SignedWrite`,
+  one hardened host `sqlite3` adapter + `.dump` preflight rejection, wire-only
+  `tests/stateful_sim.rs` fault simulation, `scripts/local-gates.sh`, and
+  `8/8` Kani proofs (`formal/kani/`).
+- Local release gates, `26/26` WASM behavior suite, `8/8` Kani proofs, offline
+  native fuel matrix, live devnet qualification (including `v0.6.4 -> v0.7.0`
+  upgrade/rollback), and read-only mainnet preflight passed.
+
 ## 0.6.4
 
 SQLite 3.54.1 maintenance release.

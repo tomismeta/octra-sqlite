@@ -6,13 +6,15 @@ Use `--json` for stable machine-readable output. Every envelope has:
 {
   "ok": true,
   "type": "query",
-  "schema": "octra-sqlite.cli.v1"
+  "schema": "octra-sqlite.cli.v2"
 }
 ```
 
-The CLI JSON contract is additive: consumers should require `ok`, `type`, and
-`schema`, then read command-specific fields. New fields may be added, but the
-documented meanings below should not change inside a stable release line.
+The CLI JSON contract is additive within a schema generation: consumers should
+require `ok`, `type`, and `schema`, then read command-specific fields.
+(`v0.7.0` bumped the CLI-local schema from `octra-sqlite.cli.v1` to
+`octra-sqlite.cli.v2` for the 6-verb CLI cut; wire formats `OSR1`, `OSW1`,
+`OSQLVFS4`, and `octra-sqlite.upgrade.bundle.v1` did not change.)
 
 Errors use the same schema on stderr:
 
@@ -20,7 +22,7 @@ Errors use the same schema on stderr:
 {
   "ok": false,
   "type": "error",
-  "schema": "octra-sqlite.cli.v1",
+  "schema": "octra-sqlite.cli.v2",
   "exit_code": 1,
   "error": {
     "code": "sql_rejected",
@@ -38,20 +40,42 @@ Some errors also include `error.hint` for operator guidance. Budget errors keep
 their stable code and may add a hint to reduce query work, lower result limits,
 or use an index-backed access pattern.
 
-Process exit codes are intentionally small for now:
+Process exit codes are explicit and machine-readable:
 
 | Exit | Meaning |
 | --- | --- |
 | `0` | Command succeeded. |
-| `1` | Command failed; use `error.code` and `error.message` for detail. |
+| `1` | Runtime, RPC, SQL, budget, or policy failure; inspect `error.code` and `error.next`. |
+| `2` | Invalid CLI arguments or flags (`error.code: "invalid_arguments"`). |
+
+Every JSON command (including `config --json`, `status --limits --json`, and
+`--help --json`) emits the standard `ok`, `type`, `schema` envelope. Errors may
+include a closed-set `error.next` recovery action (`retry`, `check_receipt`,
+`inspect_status`, `upgrade`, `configure_wallet`, `adjust_ou`, `fund_wallet`,
+`resume_program_install`).
 
 Stable error classifications:
 
 | Code | Meaning |
 | --- | --- |
+| `invalid_arguments` | CLI usage or flag parsing failed (exit code `2`). |
 | `sql_too_large` | SQL exceeded the Circle statement/payload byte limit. |
+| `sql_invalid_nul` | SQL text contained an embedded NUL byte. |
+| `unsupported_sql_statement` | Restore preflight rejected a statement disallowed by the Circle SQLite engine (for example `ATTACH`, `CREATE VIRTUAL TABLE`, `VACUUM`, or non-wrapper `PRAGMA`). |
 | `transactions_not_supported` | Restore saw unsupported transaction control SQL. |
-| `read_only` | `--read-only` refused a write. |
+| `restore_partially_applied` | Multi-batch restore failed after committing one or more earlier batches (`error.details` lists completed batches, tx hashes, and remaining statements). |
+| `read_only` | `--read-only` refused a write or mutating shell dot-command. |
+| `budget_error` | Invalid OU budget or legacy unscoped write-budget env var. |
+| `budget_below_minimum` | Requested OU is below `octra_recommendedFee.minimum` (never auto-escalated). |
+| `budget_exceeds_work_cap` | Requested OU exceeds the network's maximum useful Circle compute budget (for example devnet-sized `15M` OU on mainnet). |
+| `network_profile_mismatch` | `octra_runtimeVersion` did not match the pinned `chain_id`, signing mode, or signing domain. |
+| `missing_tx_hash` | RPC submit succeeded without returning a `tx_hash`; inspect using expected local `body_hash`. |
+| `tx_hash_mismatch` | RPC returned a `tx_hash` that disagreed with the locally computed canonical `body_hash`. |
+| `submission_indeterminate` | Transport or timeout error occurred after `octra_submit` left the process; inspect `error.details.expected_tx_hash` with `receipt` instead of resubmitting. |
+| `transaction_unconfirmed` | Wait for a submitted transaction timed out before confirmation; inspect `error.details.tx_hash` with `receipt` instead of resubmitting. |
+| `auth_db_id_mismatch` | Circle `auth_info.db_id` disagreed with the pinned database metadata `db_id`. |
+| `owner_authority_mismatch` | On-chain Circle owner diverges from the OSW1 owner key embedded in the Circle WASM. |
+| `unsupported_privacy_class` | Circle `privacy_class` (`scoped` or `circle`) is unsupported. |
 | `result_limit_exceeded` | Query exceeded the Circle row limit. |
 | `query_budget_exceeded` | Query exceeded the deterministic SQLite work limit. |
 | `exec_budget_exceeded` | Write execution exceeded the deterministic SQLite work limit. |
@@ -88,7 +112,7 @@ Produced by `new DATABASE --json`.
 {
   "ok": true,
   "type": "new",
-  "schema": "octra-sqlite.cli.v1",
+  "schema": "octra-sqlite.cli.v2",
   "manifest_version": "octra-sqlite.database.v1",
   "database": {
     "name": "art",
@@ -113,7 +137,7 @@ Produced by `new DATABASE --json`.
   "program": {
     "runtime": "wasm_v1",
     "wasm_hash": "hex...",
-    "wasm_bytes": 611677
+    "wasm_bytes": 542326
   },
   "initializer": {
     "present": true,
@@ -138,7 +162,7 @@ Produced by read SQL with `--json`.
 {
   "ok": true,
   "type": "query",
-  "schema": "octra-sqlite.cli.v1",
+  "schema": "octra-sqlite.cli.v2",
   "database": {
     "uri": "oct://devnet/oct...",
     "network": "devnet",
@@ -164,7 +188,7 @@ Produced by single-statement writes with `--json`.
 {
   "ok": true,
   "type": "write",
-  "schema": "octra-sqlite.cli.v1",
+  "schema": "octra-sqlite.cli.v2",
   "status": "confirmed",
   "tx_hash": "abc...",
   "nonce": 42,
@@ -194,7 +218,7 @@ Produced by `receipt TX_HASH [DATABASE] --json`.
 {
   "ok": true,
   "type": "receipt",
-  "schema": "octra-sqlite.cli.v1",
+  "schema": "octra-sqlite.cli.v2",
   "database": {},
   "status": "confirmed",
   "tx_hash": "abc...",
@@ -224,7 +248,7 @@ Produced by multi-statement SQL scripts with `--json`.
 {
   "ok": true,
   "type": "write_script",
-  "schema": "octra-sqlite.cli.v1",
+  "schema": "octra-sqlite.cli.v2",
   "database": {},
   "plan": {},
   "statements": 3,
@@ -244,7 +268,7 @@ Produced by `restore DATABASE --file dump.sql --json`.
 {
   "ok": true,
   "type": "restore",
-  "schema": "octra-sqlite.cli.v1",
+  "schema": "octra-sqlite.cli.v2",
   "plan": {},
   "statements": 3279,
   "batches": 200,
@@ -280,7 +304,7 @@ Use `--json-summary` for compact restore output:
 {
   "ok": true,
   "type": "restore",
-  "schema": "octra-sqlite.cli.v1",
+  "schema": "octra-sqlite.cli.v2",
   "summary": true,
   "plan": {},
   "statements": 3279,
@@ -300,13 +324,13 @@ Use `--json-summary` for compact restore output:
 ### `upgrade` and `upgrade_rollback`
 
 Produced by `upgrade DATABASE --json`, `upgrade DATABASE --dry-run --json`,
-and `upgrade rollback BUNDLE --json`.
+and `upgrade --rollback BUNDLE --json`.
 
 ```json
 {
   "ok": true,
   "type": "upgrade",
-  "schema": "octra-sqlite.cli.v1",
+  "schema": "octra-sqlite.cli.v2",
   "mode": "applied",
   "status": "applied",
   "upgrade_required": true,
@@ -356,7 +380,7 @@ and `upgrade rollback BUNDLE --json`.
 }
 ```
 
-`upgrade` without a database argument opens the guided terminal workflow.
+`upgrade DATABASE --dry-run --json` inspects preflight state without writing;
 `upgrade DATABASE --yes --json` is the non-interactive automation path. `mode`
 is `dry_run`, `planned`, `already_current`, or `applied`. `status` is
 `already_current` when no program update is pending; in that case
@@ -399,15 +423,16 @@ including on Windows, without deleting the destination first. Native Windows
 runtime verification remains outstanding; parent-directory syncing is
 best-effort, not a portable crash-durability guarantee.
 
-### `check`
+### `restore_dry_run`
 
-Produced by `check DATABASE --sql-file dump.sql --json`.
+Produced by `restore [DATABASE] --dry-run [--file dump.sql] --json`.
 
 ```json
 {
   "ok": true,
-  "type": "check",
-  "schema": "octra-sqlite.cli.v1",
+  "type": "restore_dry_run",
+  "schema": "octra-sqlite.cli.v2",
+  "dry_run": true,
   "syntax_checked": false,
   "target": {},
   "plan": {},
@@ -415,67 +440,25 @@ Produced by `check DATABASE --sql-file dump.sql --json`.
 }
 ```
 
-`check` plans and validates Octra SQLite script limits. SQLite syntax and
-semantics are enforced by SQLite inside the Circle when executed.
+`restore --dry-run` plans and validates Octra SQLite script limits offline.
+SQLite syntax and semantics are enforced by SQLite inside the Circle when
+executed.
 
-### `status`, `wallet_status`, `wallet_attach`, `wallet_import`, `verify`, `database_list`, `database_info`, `limits`, `commands`, `receipt`
+### `status`, `limits`, `help`, `config`, `new_resume`, `receipt`
 
-Inspection commands return `ok`, `type`, `schema`, and command-specific fields.
-They do not include SQL `columns` or `rows` unless they are returning an
-embedded typed SQLite query result.
+Inspection and lifecycle commands return `ok`, `type`, `schema`, and
+command-specific fields.
 
 `status --json` includes top-level fields for automation: `ready`,
 `read_ready`, `write_ready`, `sqlite_version`, `program_version`,
-`engine_current`, and `upgrade_needed`. Version fields are `null` when the live
-check is skipped or cannot complete.
+`engine_current`, and `upgrade_needed`. Add `--verify`, `--integrity`, or
+`--write-smoke` to include `typed_values`, `schema_rows`, `tables`,
+`integrity`, and `write_smoke` (atomic `CREATE+INSERT` + readback + `cleanup`)
+in the same status envelope. Add `--local` for offline config/wallet/artifact
+checks, or `--limits` for the static `type: "limits"` capability surface.
 
-The nested `readiness` object reports the underlying checks:
-`circle_reachable`, `auth_readable`, `owner_write_valid`,
-`storage_initialized`, `sqlite_ready`, and `query_ready`. Values are `null` when
-live checks are skipped or not reached.
-
-A known historical octra-sqlite engine can be read/write healthy while
-`engine_current` is `false` and `upgrade_needed` is `true`; that is an upgrade
-signal, not a generic readiness failure.
-
-Use `status DATABASE --ready` as the read/query operational gate. With `--json`,
-it prints the same single status envelope and exits nonzero when `read_ready` is
-not `true`. `write_ready` is separate so walletless public-read databases can be
-healthy for reads while still reporting that owner writes are unavailable.
-
-`verify --write-smoke --json` reports `write_smoke` as a write envelope for the
-insert step. The same object also includes `create`, `rows`, and `cleanup` so
-operators can see the full create/insert/query/drop cycle without retrying SQL.
-
-`wallet status --json` reports wallet path, file permissions, caller
-address, active target, and read/write relationship to the target Circle. It
-does not print private keys or raw wallet JSON.
-
-`wallet attach --json` and `wallet import --json` report the active wallet path
-and derived Octra address. They do not print private keys, signatures, or raw
-wallet JSON.
-
-`limits --json` is the compact capability surface for automation. It includes
-CLI/SQLite/schema versions, SQL byte and VDBE work limits, result row/response
-limits, exact VFS capacity, restore behavior, read/write auth facts,
-confidentiality facts, and available trace modes. In particular,
-`confidentiality.encrypted` is `false`,
-`confidentiality.sealed_read_access` is `authenticated_circle_owner`, and
-`confidentiality.sealed_owner_only` is `true`. These describe the current
-[upstream RPC source contract](policy.md#current-model), not network proof or a
-new program ACL. A sealed `new` manifest uses
-`read_access: "authenticated_circle_owner"` and `read_owner_only: true`; a public
-manifest uses `read_access: "public"` and `read_owner_only: false`. Public mode
-permits walletless complete SQLite file export. Neither mode encrypts SQL or
-stored data (`encrypted: false` in both manifests). Write SQL and values are
-marked visible in transaction history, and
-`storage.max_dirty_pages_per_exec` distinguishes per-write capacity from total
-database capacity. Contract `response_too_large` errors are reported to CLI
-automation as `result_too_large`.
-
-`commands --json` lists the supported CLI command surface and the stable JSON
-envelopes each command can emit. Use it when a caller needs command discovery
-without parsing human help text.
+Use `octra-sqlite --help --json` for machine-readable command and flag
+discovery (`type: "help"`), generated directly from the CLI's command table.
 
 ## RPC Trace
 

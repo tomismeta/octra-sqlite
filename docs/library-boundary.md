@@ -7,46 +7,76 @@
 The crate root is the first-story application API:
 
 ```rust
-use octra_sqlite::Client;
+use octra_sqlite::{Client, Ou, sql};
 
 let client = Client::from_default_config()?;
 let db = client.database("organization")?;
-let rows = db.query("select * from person order by first_name;")?;
+let query = format!(
+    "select id, first_name from person where last_name = {} order by id;",
+    sql::text_literal("Lovelace")?
+);
+let rows = db.query(&query)?;
+for row in rows.rows() {
+    let id: i64 = row.get(0)?;
+    let name: &str = row.get_by_name("first_name")?;
+    println!("{id}: {name}");
+}
 ```
 
 Root exports are intentionally small:
 
-- `Client`, `ClientOptions`, and `Database`
-- `QueryResult`, `ExecuteResult`, and `SubmittedTransaction`
-- `AuthInfo`, `ProgramInfo`, `StorageInfo`, and `ReadMode`
+- `Client`, `ClientBuilder`, `Database`, and `SecretKey`
+- `QueryResult`, `Row`, `SqlValue`, `FromSql`, `ExecuteResult`, and
+  `SubmittedTransaction`
+- `AuthInfo`, `ProgramInfo`, `StorageInfo`, `ReadMode`, and `Ou`
+- `sql` (`text_literal`, `blob_literal`)
 - `Value`, `Error`, `ErrorKind`, and `Result`
 
-`Client` is the control plane: configuration, transport ownership, and database
-selection. `Database` is the data plane: SQL reads, writes, and inspection.
+`Client` is the control plane: explicit configuration, non-`Clone` secret key
+material, shared `Transport` ownership, and database selection. `Client::default()`
+is purely in-memory with zero filesystem or environment reads. `Database` is the
+data plane: SQL reads, writes, and inspection.
 
-The CLI's ordinary one-statement query and write paths use this same
-`Database` data plane. CLI-only workflows stay lower level where they need
-capabilities the application API deliberately does not expose: RPC tracing,
-script batching, restore, deployment, verification, and engine upgrades. This
-keeps one implementation for routine SQL without inflating the root API to fit
-operator concerns.
+The CLI's routine SQL, shell, backup, restore, and inspection paths share this
+same `Database` and `Client` transport boundary. CLI-only workflows keep
+operator concerns (RPC tracing, script batching, restore, deployment, and engine
+upgrades) in `src/cli/` without inflating the root API.
 
-`Database::execute(sql)` is the confirmed write path.
-`Database::execute_no_wait(sql)` returns `SubmittedTransaction`; pass it to
-`Database::wait(&submitted)` to complete the lifecycle.
-`Database::storage_info()` returns typed VFS state and effective Circle storage
-limits. `ExecuteResult::effort()` exposes receipt effort when Octra reports it.
+### Native Query Results
 
-Explicit signed budgets use `Database::execute_with_ou(sql, ou)` and
-`Database::execute_no_wait_with_ou(sql, ou)`. Staged signing has matching
-`Database::prepare_write_with_ou(sql, ou)` and
-`Database::prepare_write_no_wait_with_ou(sql, ou)` methods; inspect
-`PreparedWrite::ou()` before signing. `ou` is a positive decimal integer
-fitting `u64`, with surrounding whitespace ignored. It is signed into the
-transaction and never increased automatically. The existing execute/prepare
-methods retain `1000` OU. That compatibility default is not sufficient for
-current native OSW1 execution; 15 million OU is measured-fixture guidance,
-not a guarantee for arbitrary SQL. Higher budgets can authorize higher fees.
+`Database::query(sql)` decodes OSR1 payloads directly into an opaque
+`QueryResult` holding validated rectangular rows of native `SqlValue` cells
+(`Null`, `Integer(i64)`, `Real(f64)`, `Text(String)`, `Blob(Vec<u8>)`) without
+a JSON round-trip. `Row<'a>` borrows columns and cells from `QueryResult`:
+
+- `row.get::<T>(index)` and `row.get_by_name::<T>(name)` enforce strict
+  `FromSql<'a>` conversions (no silent string-to-number or BLOB-to-UTF-8
+  coercions; integer overflow fails closed; `Option<T>` maps `NULL` to `None`).
+- Duplicate column names fail closed with an ambiguity error on named access;
+  positional access always works.
+- Non-OSR1 `query_typed` payloads that are not recognized contract errors fail
+  closed with `ErrorKind::Decode` rather than producing empty tables.
+
+### Explicit Budgets & Consuming Write Capabilities
+
+- `Database::execute(sql, ou)` signs with OCE1 opening framing (verified against
+  `octra_runtimeVersion` and `octra_recommendedFee`), verifies the returned
+  `tx_hash` against local `body_hash`, and waits for a verified receipt targeting
+  the selected Circle.
+- `Database::submit(sql, ou)` returns `SubmittedTransaction` (with required
+  `circle`, `wallet`, and verified `tx_hash`); pass it to `Database::wait(&submitted)`
+  to complete confirmation.
+- Staged signing uses consuming, non-`Clone` capabilities:
+  `prepare_write(sql, ou) -> PreparedWrite`, `sign(prepared) -> SignedWrite`,
+  and `submit_signed(signed)` / `submit_signed_and_wait(signed)`.
+- `Ou` wraps `NonZeroU64`; budgets below `minimum` fail closed with
+  `budget_below_minimum` (never auto-escalated) and budgets exceeding
+  `max_useful_ou` on rate-scaled networks such as mainnet (`154,000` OU cap at
+  `work_per_raw = 1000`) fail closed with `budget_exceeds_work_cap` pre-signing.
+- `Database::storage_info()` returns typed VFS state and optional engine limits
+  (including `max_backup_chunk_pages`). `Database::recommended_fee(op_type)`
+  queries `octra_recommendedFee`. `ExecuteResult::effort()` exposes confirmed
+  runtime effort when Octra reports it.
 
 Receipt waits poll at most 45 times with two-second pauses between attempts
 (transport retries/latency are additional), treating numeric RPC error 112 as
@@ -68,47 +98,39 @@ local protocol boundary. Callers should not classify human error text.
 
 It exposes local config types and helpers:
 
-- `Config`, `NetworkConfig`, and `DatabaseMetadata`
+- `Config`, `NetworkConfig`, `DatabaseMetadata`, `NetworkPin`, `RuntimeVersion`,
+  and `TxSigningMode`
 - `config_path`, `load_config`, and `write_config`
 
 It exposes the supported transport seam:
 
 - `Transport`
-- `HttpTransport`
-- `RpcTraceMode`
+- `HttpTransport`, `DestinationPolicy`, and `RpcTraceMode` (behind `http`)
 
-It exposes the advanced write/signer lifecycle:
+It exposes the advanced write/signer and fee types:
 
-- `PreparedWrite`
-- `PreparedOwnerWrite`
-- `SignedWrite`
-- `Operation`
-- `OperationSafety`
-
-Use `Operation::Execute.safety()` when an adapter needs to surface whether an
-operation reads SQL, mutates state, submits a transaction, waits for a receipt,
-or requires OSW1 owner write intent. The metadata is target-independent and
-conservative; public reads can use unsigned Circle views.
+- `PreparedWrite`, `PreparedOwnerWrite`, `SignedWrite`
+- `FeeQuote`, `Ou`
 
 ## Raw
 
-`octra_sqlite::client::raw` is supported raw plumbing for the CLI, audits,
-tests, and advanced adapters.
-
-It exposes sessions and direct Octra RPC helpers such as `view`, `query_typed`,
-`exec_sql`, `submit_tx`, and `wait_for_transaction`. New app, REST, MCP, A2A,
-or service integrations should start with `Client` and `Database` and use
-`raw` only when they need direct RPC control or an operator workflow that is
-not part of the application data plane.
+`octra_sqlite::client::raw` is narrow, transport-bound RPC plumbing for
+adapters and operational tooling (`view`, `circle_info`, `program_info`,
+`circle_program`, `transaction`, `transactions_by_address`, `runtime_version`,
+`recommended_fee`). Every helper binds to an explicit `&Client<T>` or
+`&Database<T>` and never constructs implicit HTTP transports.
 
 ## Protocol
 
-`octra_sqlite::protocol` is transport-independent wire format support:
+`octra_sqlite::protocol` is transport-independent, IO-free wire format support:
 
-- `osr1`: typed SQL result decoding
-- `osw1`: owner write intent framing
+- `budget`: `Ou`, `FeeQuote`, and rate/cap-aware Circle compute work math
+- `osr1`: direct native `SqlValue` / `DecodedTable` and JSON OSR1 decoding
+- `osw1`: owner write intent framing (with NUL and byte-length guards)
+- `sql`: `text_literal` and `blob_literal` formatters
 - `target`: `oct://` database URI parsing and read modes
-- `tx`: canonical Octra transaction JSON
+- `tx`: validated canonical Octra `Tx`, `body_hash`, `RuntimeVersion`,
+  `NetworkPin`, and OCE1 opening signing frames
 
 Adapters should not reimplement OSR1, OSW1, target parsing, or transaction
 canonicalization.

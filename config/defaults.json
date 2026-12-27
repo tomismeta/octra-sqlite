@@ -5,11 +5,15 @@
   "networks": {
     "devnet": {
       "rpc": "https://devnet.octrascan.io/rpc",
-      "explorer": "https://devnet.octrascan.io"
+      "explorer": "https://devnet.octrascan.io",
+      "chain_id": "octra-devnet-9871-cluster",
+      "signing_domain": "octra-devnet-9871-cluster"
     },
     "mainnet": {
       "rpc": "https://octra.network/rpc",
-      "explorer": "https://octrascan.io"
+      "explorer": "https://octrascan.io",
+      "chain_id": "octra-mainnet",
+      "signing_domain": "octra-mainnet"
     }
   }
 }

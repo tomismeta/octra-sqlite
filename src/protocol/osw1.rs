@@ -5,12 +5,18 @@ use super::error::{Error, Result};
 /// Domain separator for OSW1 owner-write intent frames.
 pub const DOMAIN: &[u8] = b"octra-sqlite.osw1.v1\0";
 
+/// Maximum SQL byte length accepted by the Circle contract (`MAX_SQL_BYTES - 1`).
+pub const MAX_SQL_BYTES: usize = 8_191;
+
 /// Frame a database, sequence, Circle method, and SQL for owner signing.
 pub fn frame(db_id: &[u8; 32], sequence: u64, method: &str, sql: &str) -> Result<Vec<u8>> {
     if method.is_empty() || method.len() > 16 {
         return Err(Error::new("OSW1 method must be 1..16 bytes"));
     }
-    if sql.len() > u32::MAX as usize {
+    if sql.as_bytes().contains(&0) {
+        return Err(Error::new("OSW1 SQL must not contain NUL bytes"));
+    }
+    if sql.len() > MAX_SQL_BYTES {
         return Err(Error::new("OSW1 SQL is too large"));
     }
     let mut message = Vec::with_capacity(DOMAIN.len() + 32 + 8 + 2 + method.len() + 4 + sql.len());

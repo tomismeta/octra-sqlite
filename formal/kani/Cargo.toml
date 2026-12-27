@@ -1,0 +1,11 @@
+[workspace]
+
+[package]
+name = "octra-sqlite-kani"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.96"
+publish = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(feature, values("cli"))'] }

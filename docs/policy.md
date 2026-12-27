@@ -87,11 +87,9 @@ event: octra.sqlite.error
 value: sqlite_exec_failed:<sqlite error>
 ```
 
-Set `OCTRA_SQLITE_EMIT_SQL_ONCHAIN_EVENT=1` to use `exec_trace` and emit full
-SQL text as an additional `octra.sqlite.sql` on-chain event. This is permanent,
-and public-read databases make that event public. The default keeps SQL text
-out of the additional event and emits only the SQL hash event; the containing
-write transaction still carries the full SQL text and values.
+The CLI always uses `exec` (emitting only the SQL hash event `octra.sqlite.exec`),
+keeping full SQL text out of additional on-chain event topics. The containing
+write transaction itself still carries the full SQL text and values.
 
 ## Native Policy Roadmap
 

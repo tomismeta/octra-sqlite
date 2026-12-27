@@ -1,5 +1,9 @@
+#![cfg(feature = "cli")]
+#![forbid(unsafe_code)]
+
 use serde_json::Value;
 use std::fs;
+use std::io::Write;
 use std::process::{Command, Stdio};
 
 fn octra_sqlite() -> Command {
@@ -7,16 +11,16 @@ fn octra_sqlite() -> Command {
 }
 
 #[test]
-fn limits_json_is_machine_readable_without_wallet() {
+fn status_limits_json_is_machine_readable_without_wallet() {
     let output = octra_sqlite()
-        .args(["limits", "--json"])
+        .args(["status", "--limits", "--json"])
         .output()
-        .expect("run octra-sqlite limits --json");
+        .expect("run octra-sqlite status --limits --json");
     assert!(output.status.success());
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["ok"], true);
     assert_eq!(value["type"], "limits");
-    assert_eq!(value["schema"], "octra-sqlite.cli.v1");
+    assert_eq!(value["schema"], "octra-sqlite.cli.v2");
     assert_eq!(value["result"]["limit_error"], "result_limit_exceeded");
     assert_eq!(
         value["auth"]["auto_read_policy"],
@@ -34,130 +38,187 @@ fn limits_json_is_machine_readable_without_wallet() {
 }
 
 #[test]
-fn commands_json_is_machine_readable_without_wallet() {
+fn help_json_lists_six_verbs_and_implicit_sql() {
     let output = octra_sqlite()
-        .args(["commands", "--json"])
+        .args(["--help", "--json"])
         .output()
-        .expect("run octra-sqlite commands --json");
+        .expect("run octra-sqlite --help --json");
     assert!(output.status.success());
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["ok"], true);
-    assert_eq!(value["type"], "commands");
-    assert_eq!(value["schema"], "octra-sqlite.cli.v1");
-    assert!(
-        value["commands"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|command| command["command"] == "octra-sqlite DATABASE \"SQL\"")
-    );
-    assert!(
-        value["json_envelopes"]
-            .as_array()
-            .unwrap()
-            .contains(&Value::String("commands".to_string()))
+    assert_eq!(value["type"], "help");
+    assert_eq!(value["schema"], "octra-sqlite.cli.v2");
+    let names: Vec<&str> = value["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["sql", "new", "restore", "status", "receipt", "upgrade", "config"]
     );
 }
 
 #[test]
-fn json_errors_have_stable_shape_and_exit_code() {
+fn restore_dry_run_json_errors_keep_stable_codes_and_schema() {
     let output = octra_sqlite()
-        .args(["check", "--json"])
+        .args(["restore", "--dry-run", "--json"])
         .stdin(Stdio::null())
         .output()
-        .expect("run failing octra-sqlite check --json");
-    assert!(!output.status.success());
+        .expect("run failing octra-sqlite restore --dry-run --json");
+    assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     let value: Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(value["ok"], false);
     assert_eq!(value["type"], "error");
-    assert_eq!(value["schema"], "octra-sqlite.cli.v1");
+    assert_eq!(value["schema"], "octra-sqlite.cli.v2");
     assert_eq!(value["exit_code"], 1);
-    assert!(value["error"]["code"].is_string());
     assert!(
         value["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("check requires")
+            .contains("restore requires")
     );
+
+    let run_piped = |sql: &str| {
+        let mut child = octra_sqlite()
+            .args(["restore", "--dry-run", "--json"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(sql.as_bytes()).unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let oversized = run_piped(&"x".repeat(8_192));
+    assert_eq!(oversized.status.code(), Some(1));
+    let val: Value = serde_json::from_slice(&oversized.stderr).unwrap();
+    assert_eq!(val["error"]["code"], "sql_too_large");
+
+    let tx = run_piped("savepoint before_write;");
+    assert_eq!(tx.status.code(), Some(1));
+    let val: Value = serde_json::from_slice(&tx.stderr).unwrap();
+    assert_eq!(val["error"]["code"], "transactions_not_supported");
+
+    let ok = run_piped("BEGIN TRANSACTION;\nCREATE TABLE t(id int);\nCOMMIT;\n");
+    assert!(ok.status.success());
+    let val: Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(val["ok"], true);
+    assert_eq!(val["type"], "restore_dry_run");
+    assert_eq!(val["syntax_checked"], false);
+    assert_eq!(val["plan"]["executable_statements"], 1);
+    assert_eq!(val["plan"]["skipped_statements"], 2);
 }
 
 #[test]
-fn json_errors_keep_source_owned_limit_codes() {
-    let oversized = "x".repeat(8_192);
-    let output = octra_sqlite()
-        .args(["check", "--json", "--sql", &oversized])
-        .output()
-        .expect("run oversized octra-sqlite check --json");
-    assert!(!output.status.success());
-    let value: Value = serde_json::from_slice(&output.stderr).unwrap();
-    assert_eq!(value["error"]["code"], "sql_too_large");
+fn config_wallet_target_and_new_errors_keep_stable_codes() {
+    let dir = std::env::temp_dir().join(format!("octra-sqlite-json-v2-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let cfg = dir.join("config.json");
 
     let output = octra_sqlite()
-        .args(["check", "--json", "--sql", "savepoint before_write;"])
+        .args(["config", "--import-wallet", "--json"])
+        .env("HOME", &dir)
+        .env("OCTRA_SQLITE_CONFIG", &cfg)
+        .stdin(Stdio::null())
         .output()
-        .expect("run unsupported transaction check --json");
-    assert!(!output.status.success());
-    let value: Value = serde_json::from_slice(&output.stderr).unwrap();
-    assert_eq!(value["error"]["code"], "transactions_not_supported");
-}
-
-#[test]
-fn wallet_target_and_database_errors_keep_their_stable_codes() {
-    let home =
-        std::env::temp_dir().join(format!("octra-sqlite-json-errors-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&home);
-    fs::create_dir_all(&home).unwrap();
-
-    let output = octra_sqlite()
-        .args(["wallet", "import", "--json"])
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .output()
-        .expect("run wallet import without a source");
-    assert!(!output.status.success());
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
     let value: Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(value["error"]["code"], "wallet_error");
 
     let output = octra_sqlite()
-        .args(["database", "info", "not-a-database-target", "--json"])
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["config", "--save", "demo", "oct://devnet/octABC", "--json"])
+        .env("HOME", &dir)
+        .env("OCTRA_SQLITE_CONFIG", &cfg)
         .output()
-        .expect("run database info with an invalid target");
-    assert!(!output.status.success());
-    let value: Value = serde_json::from_slice(&output.stderr).unwrap();
-    assert_eq!(value["error"]["code"], "target_error");
-
-    let output = octra_sqlite()
-        .args(["database", "set", "demo", "oct://devnet/octABC"])
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .output()
-        .expect("save a database name");
+        .unwrap();
     assert!(output.status.success());
+    let saved: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(saved["schema"], "octra-sqlite.cli.v2");
+    assert_eq!(saved["databases"]["demo"], "oct://devnet/octABC");
 
-    let output = octra_sqlite()
+    let dup = octra_sqlite()
         .args(["new", "demo", "--json"])
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("HOME", &dir)
+        .env("OCTRA_SQLITE_CONFIG", &cfg)
         .output()
-        .expect("run new with an existing database name");
-    assert!(!output.status.success());
-    let value: Value = serde_json::from_slice(&output.stderr).unwrap();
+        .unwrap();
+    assert_eq!(dup.status.code(), Some(1));
+    let value: Value = serde_json::from_slice(&dup.stderr).unwrap();
     assert_eq!(value["error"]["code"], "target_error");
 
-    let missing_wallet = home.join("missing-wallet.json");
-    let output = octra_sqlite()
+    let missing_wallet = dir.join("missing-wallet.json");
+    let mw = octra_sqlite()
         .args(["new", "fresh", "--json", "--wallet"])
         .arg(&missing_wallet)
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("HOME", &dir)
+        .env("OCTRA_SQLITE_CONFIG", &cfg)
+        .env_remove("OCTRA_PRIVATE_KEY_B64")
         .output()
-        .expect("run new with a missing wallet path");
-    assert!(!output.status.success());
-    let value: Value = serde_json::from_slice(&output.stderr).unwrap();
+        .unwrap();
+    assert_eq!(mw.status.code(), Some(1));
+    let value: Value = serde_json::from_slice(&mw.stderr).unwrap();
     assert_eq!(value["error"]["code"], "wallet_error");
 
-    fs::remove_dir_all(home).unwrap();
+    // Legacy unscoped OCTRA_SQLITE_WRITE_OU must fail closed.
+    let legacy = octra_sqlite()
+        .args(["new", "demo2", "--json", "create table t(id integer);"])
+        .env("HOME", &dir)
+        .env("OCTRA_SQLITE_CONFIG", &cfg)
+        .env("OCTRA_PRIVATE_KEY_B64", "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=")
+        .env("OCTRA_SQLITE_WRITE_OU", "15000000")
+        .output()
+        .unwrap();
+    assert_eq!(legacy.status.code(), Some(1));
+    let err: Value = serde_json::from_slice(&legacy.stderr).unwrap();
+    assert_eq!(err["error"]["code"], "budget_error");
+    assert!(err["error"]["message"].as_str().unwrap().contains("OCTRA_SQLITE_DEVNET_WRITE_OU"));
+
+    // status --local --json with missing explicit wallet exits 1 with ok:false.
+    let st = octra_sqlite()
+        .args(["status", "--local", "--json", "--wallet"])
+        .arg(&missing_wallet)
+        .env("HOME", &dir)
+        .env("OCTRA_SQLITE_CONFIG", &cfg)
+        .env_remove("OCTRA_PRIVATE_KEY_B64")
+        .output()
+        .unwrap();
+    assert_eq!(st.status.code(), Some(1));
+    let st_json: Value = serde_json::from_slice(&st.stdout).unwrap();
+    assert_eq!(st_json["ok"], false);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn removed_verbs_and_bad_flags_emit_json_envelope_and_exit_code_2() {
+    for removed in ["deploy", "setup", "verify", "check", "limits", "commands", "database", "wallet", "open"] {
+        let out = octra_sqlite()
+            .args([removed, "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "verb {removed}");
+        assert!(out.stdout.is_empty());
+        let value: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["type"], "error");
+        assert_eq!(value["schema"], "octra-sqlite.cli.v2");
+        assert_eq!(value["exit_code"], 2);
+        assert_eq!(value["error"]["code"], "invalid_arguments");
+    }
+
+    let bad_flag = octra_sqlite()
+        .args(["art", "--definitely-not-a-flag", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_flag.status.code(), Some(2));
+
+    let version = octra_sqlite().args(["--version"]).output().unwrap();
+    assert_eq!(version.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&version.stdout).contains(env!("CARGO_PKG_VERSION")));
 }
